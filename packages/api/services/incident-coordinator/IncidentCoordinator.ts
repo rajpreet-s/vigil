@@ -7,21 +7,25 @@ import {
     INCIDENT_HARD_MAX_DURATION_MS,
     INCIDENT_SETTLE_DELAY_MS
 } from '../../constants/timerConstants.js';
-import { triggerIncidentAnalysis } from './IncidentAnalysisTrigger.js';
+import { JobQueue } from './JobQueue.js';
 import { servicesMatch, computeInfraSimilarity } from './normalizer.js';
 
 export class IncidentCoordinator {
     private anomalyId: UUID;
     private prisma: PrismaClient;
     private logger: FastifyBaseLogger | undefined;
+    private jobQueue: JobQueue;
 
-    // Track active settle timers in-memory mapped by incident ID
-    private static activeTimers = new Map<string, NodeJS.Timeout>();
-    
-    constructor(anomalyId: UUID, prisma: PrismaClient, logger?: FastifyBaseLogger) {
+    constructor(
+        anomalyId: UUID,
+        prisma: PrismaClient,
+        logger?: FastifyBaseLogger,
+        jobQueue?: JobQueue
+    ) {
         this.anomalyId = anomalyId;
         this.prisma = prisma;
         this.logger = logger;
+        this.jobQueue = jobQueue ?? new JobQueue(prisma, logger);
     }
 
     async coordinate() {
@@ -35,32 +39,35 @@ export class IncidentCoordinator {
         }
         
         // 2. Query: Find active incidents (OPEN, PROCESSING, PENDING_REVIEW) within lookback window
+        // Scoped strictly to anomaly.org_id (never query across all orgs when org_id is missing).
         const lookbackLimit = new Date(anomaly.detected_at.getTime() - INCIDENT_LOOKBACK_WINDOW_MS);
-        const activeIncidents = await this.prisma.incident.findMany({
-            where: {
-                status: { in: ['OPEN', 'PROCESSING', 'PENDING_REVIEW'] },
-                updated_at: {
-                    gt: lookbackLimit
-                },
-                ...(anomaly.org_id ? { OR: [{ org_id: anomaly.org_id }, { org_id: null }] } : {})
-            },
-            include: {
-                anomalies: {
-                    select: {
-                        id: true,
-                        service_name: true,
-                        metric_name: true,
-                        raw_payload: true,
-                        detected_at: true,
-                    },
-                    take: 20,
-                    orderBy: { detected_at: 'desc' }
-                }
-            },
-            orderBy: {
-                started_at: 'asc' // Prioritize oldest active incident to preserve the original root cause
-            }
-        });
+        const activeIncidents = anomaly.org_id
+            ? await this.prisma.incident.findMany({
+                  where: {
+                      status: { in: ['OPEN', 'PROCESSING', 'PENDING_REVIEW'] },
+                      updated_at: {
+                          gt: lookbackLimit
+                      },
+                      org_id: anomaly.org_id
+                  },
+                  include: {
+                      anomalies: {
+                          select: {
+                              id: true,
+                              service_name: true,
+                              metric_name: true,
+                              raw_payload: true,
+                              detected_at: true,
+                          },
+                          take: 20,
+                          orderBy: { detected_at: 'desc' }
+                      }
+                  },
+                  orderBy: {
+                      started_at: 'asc' // Prioritize oldest active incident to preserve the original root cause
+                  }
+              })
+            : [];
 
         // 3. Coordinate: Determine which incident (if any) this anomaly belongs to
         for (const incident of activeIncidents) {
@@ -74,7 +81,7 @@ export class IncidentCoordinator {
                     where: { id: this.anomalyId },
                     data: { incident_id: incident.id }
                 });
-                await this.handleIncidentJoined(incident, anomaly.service_name);
+                await this.handleIncidentJoined(incident, anomaly.service_name, anomaly.alert_status === 'resolved');
                 return;
             }
 
@@ -85,7 +92,7 @@ export class IncidentCoordinator {
                     `[IC] Service "${anomaly.service_name}" joined incident ${incident.id} via ${resolution.layer} (score: ${resolution.score}).`
                 );
                 await this.pushIncidentServices(incident, anomaly.service_name);
-                await this.handleIncidentJoined(incident, anomaly.service_name);
+                await this.handleIncidentJoined(incident, anomaly.service_name, anomaly.alert_status === 'resolved');
                 return;
             }
         }
@@ -95,15 +102,23 @@ export class IncidentCoordinator {
             `[IC] No active incident matched for service "${anomaly.service_name}". Creating new incident.`
         );
         const newIncident = await this.createNewIncident(anomaly);
-        this.resetSettleTimer(newIncident.id, newIncident.started_at);
+        if (anomaly.alert_status !== 'resolved') {
+            await this.resetSettleTimer(newIncident.id, newIncident.started_at, newIncident.org_id);
+        }
     }
 
     /**
      * Handles state-specific updates when a service joins an incident.
      */
-    private async handleIncidentJoined(incident: Incident, serviceName: string) {
+    private async handleIncidentJoined(
+        incident: Incident,
+        serviceName: string,
+        isAlreadyResolved = false
+    ) {
         if (incident.status === 'OPEN') {
-            this.resetSettleTimer(incident.id, incident.started_at);
+            if (!isAlreadyResolved) {
+                await this.resetSettleTimer(incident.id, incident.started_at, incident.org_id);
+            }
         } else if (incident.status === 'PROCESSING') {
             this.logger?.info(
                 `[IC] Incident ${incident.id} is PROCESSING. Appended anomaly ${this.anomalyId} (${serviceName}) to incident context.`
@@ -136,10 +151,12 @@ export class IncidentCoordinator {
     ): Promise<{ matched: boolean; layer: string; score: number }> {
         const serviceName = anomaly.service_name;
 
-        // Fetch topology edges scoped to org if available
-        const topologyRows = await this.prisma.topology.findMany({
-            where: incident.org_id ? { OR: [{ org_id: incident.org_id }, { org_id: null }] } : {}
-        });
+        // Fetch topology edges scoped strictly to incident.org_id (never query across orgs when null)
+        const topologyRows = incident.org_id
+            ? await this.prisma.topology.findMany({
+                  where: { org_id: incident.org_id }
+              })
+            : [];
 
         // ── Signal 1: Topology (direct + transitive k-hop BFS) ────────────────
         if (topologyRows.length > 0) {
@@ -282,40 +299,52 @@ export class IncidentCoordinator {
         return null;
     }
 
-    private resetSettleTimer(incidentId: string, startedAt: Date) {
-        // Clear any existing settle timer for this incident
-        const existingTimer = IncidentCoordinator.activeTimers.get(incidentId);
-        if (existingTimer) {
-            clearTimeout(existingTimer);
-            IncidentCoordinator.activeTimers.delete(incidentId);
+    public async resetSettleTimer(
+        incidentId: string,
+        startedAt: Date,
+        orgId?: string | null
+    ): Promise<void> {
+        let resolvedOrgId: string | null = orgId ?? null;
+        if (orgId === undefined) {
+            const incident = await this.prisma.incident.findUnique({
+                where: { id: incidentId },
+                select: { org_id: true },
+            });
+            resolvedOrgId = incident?.org_id ?? null;
         }
 
-        const now = new Date().getTime();
+        const now = Date.now();
         const start = startedAt.getTime();
         const hardMaxTime = start + INCIDENT_HARD_MAX_DURATION_MS;
 
-        // If we have already reached or exceeded the hard max, do not reset the timer
+        // If we have already reached or exceeded the hard max, schedule an immediate
+        // SETTLE_INCIDENT job if none is already PENDING or PROCESSING.
         if (now >= hardMaxTime) {
-            this.logger?.info(
-                `[IncidentCoordinator] Hard max (${INCIDENT_HARD_MAX_DURATION_MS / 60000}m) reached for incident ${incidentId}. Settle timer will not be reset.`
-            );
+            const hasActive = await this.jobQueue.hasActiveSettleJob(incidentId);
+            if (!hasActive) {
+                this.logger?.info(
+                    `[IncidentCoordinator] Hard max (${INCIDENT_HARD_MAX_DURATION_MS / 60000}m) reached for incident ${incidentId}. Scheduling immediate SETTLE_INCIDENT job.`
+                );
+                await this.jobQueue.scheduleSettleJob(incidentId, resolvedOrgId, 0, new Date());
+            } else {
+                this.logger?.info(
+                    `[IncidentCoordinator] Hard max (${INCIDENT_HARD_MAX_DURATION_MS / 60000}m) reached for incident ${incidentId}. Active settle job already exists.`
+                );
+            }
             return;
         }
 
-        // Calculate actual delay: either the settle delay, or the remaining time until the hard max, whichever is smaller
-        const remainingTime = hardMaxTime - now;
-        const delay = Math.min(INCIDENT_SETTLE_DELAY_MS, remainingTime);
-
-        this.logger?.info(
-            `[IncidentCoordinator] Resetting settle timer for incident ${incidentId} to ${delay / 1000}s (remaining hard max window: ${remainingTime / 1000}s).`
+        const hardMaxDeadline = new Date(hardMaxTime);
+        const scheduledAt = await this.jobQueue.scheduleSettleJob(
+            incidentId,
+            resolvedOrgId,
+            INCIDENT_SETTLE_DELAY_MS,
+            hardMaxDeadline
         );
 
-        const timer = setTimeout(async () => {
-            IncidentCoordinator.activeTimers.delete(incidentId);
-            await triggerIncidentAnalysis(incidentId, this.prisma, this.logger);
-        }, delay);
-
-        IncidentCoordinator.activeTimers.set(incidentId, timer);
+        this.logger?.info(
+            `[IncidentCoordinator] Scheduled durable settle job for incident ${incidentId} at ${scheduledAt.toISOString()} (hard max: ${hardMaxDeadline.toISOString()}).`
+        );
     }
 
     private async pushIncidentServices(incident: Incident, serviceName: string) {
@@ -353,18 +382,31 @@ export class IncidentCoordinator {
     private async createNewIncident(anomaly: Anomaly) {
         // Generate a stable UUID for both ID and thread_id matching the flow architecture
         const incidentId = randomUUID() as UUID;
+        const isAlreadyResolved = anomaly.alert_status === 'resolved';
+        const resolvedAt = isAlreadyResolved ? (anomaly.resolved_at ?? new Date()) : null;
+        const mttrSeconds =
+            isAlreadyResolved && resolvedAt
+                ? Math.max(0, Math.round((resolvedAt.getTime() - anomaly.detected_at.getTime()) / 1000))
+                : null;
 
         // 1. Insert new Incident row
         const incident = await this.prisma.incident.create({
             data: {
                 id: incidentId,
                 thread_id: incidentId,
-                status: 'OPEN',
+                status: isAlreadyResolved ? 'RESOLVED' : 'OPEN',
                 org_id: anomaly.org_id,
                 services_affected: [anomaly.service_name],
                 blast_radius: [anomaly.service_name],
                 started_at: anomaly.detected_at,
-                updated_at: anomaly.detected_at
+                updated_at: anomaly.detected_at,
+                ...(isAlreadyResolved
+                    ? {
+                          resolved_at: resolvedAt,
+                          mttr_seconds: mttrSeconds,
+                          auto_resolved: true,
+                      }
+                    : {}),
             }
         });
 

@@ -81,8 +81,9 @@ export async function initAgent(): Promise<void> {
 // Error handling contract:
 //   AgentError  → known, typed node failure; log structured + mark DB as failed.
 //                 Do NOT rethrow — the incident has been recorded.
-//   Unknown err → unexpected crash (framework bug, OOM, …); rethrow so
-//                 server.ts can log it at ERROR level as an unhandled exception.
+//   Unknown err → unexpected crash (framework bug, OOM, …); mark DB as failed
+//                 so the incident is never left stuck in PROCESSING, then rethrow
+//                 so server.ts can log it at ERROR level as an unhandled exception.
 
 export async function runIncidentAnalysis(incidentId: string): Promise<void> {
     graphLogger.info({ incidentId }, 'Starting incident analysis graph run');
@@ -120,9 +121,12 @@ export async function runIncidentAnalysis(incidentId: string): Promise<void> {
             await markIncidentFailed(incidentId, err.message);
         } else {
             // ── Unexpected crash ───────────────────────────────────────────────
-            // Do not swallow — rethrow so server.ts .catch() surfaces it as an
+            // Mark incident FAILED so an unhandled crash never leaves it stuck in
+            // PROCESSING, then rethrow so server.ts .catch() surfaces it as an
             // unhandled exception with its own ERROR log entry.
             graphLogger.error({ incidentId, err }, 'Graph run crashed unexpectedly');
+            const errorMessage = err instanceof Error ? err.message : String(err);
+            await markIncidentFailed(incidentId, errorMessage);
             throw err;
         }
     }
@@ -130,12 +134,21 @@ export async function runIncidentAnalysis(incidentId: string): Promise<void> {
 
 // ─── markIncidentFailed ───────────────────────────────────────────────────────
 // Writes failure status back to Postgres so the incident is never left
-// silently pending. The `reason` is stored for dashboard / on-call visibility.
+// silently stuck in PROCESSING. The `reason` is stored for dashboard visibility.
 
 async function markIncidentFailed(incidentId: string, reason: string): Promise<void> {
     try {
-        await prisma.incident.update({
-            where: { id: incidentId },
+        await prisma.incident.updateMany({
+            where: {
+                id: incidentId,
+                status: {
+                    notIn: [
+                        IncidentStatus.RESOLVED,
+                        IncidentStatus.APPROVED,
+                        IncidentStatus.DISMISSED,
+                    ],
+                },
+            },
             data: {
                 status: IncidentStatus.FAILED,
                 failure_reason: reason,
@@ -143,7 +156,7 @@ async function markIncidentFailed(incidentId: string, reason: string): Promise<v
         });
     } catch (dbErr) {
         // If even the failure-write fails, log it — do not throw. The original
-        // AgentError has already been logged above with full context.
+        // error has already been logged above with full context.
         graphLogger.error(
             { incidentId, dbErr },
             'markIncidentFailed: could not write failure status to DB'
