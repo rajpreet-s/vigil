@@ -226,6 +226,8 @@ jobs:
               run: |
                   kubectl apply -f iac/k8s/00-namespace.yaml
                   kubectl apply -f iac/k8s/01-sealed-secrets.yaml
+                  kubectl apply -f iac/k8s/02-databases.yaml
+                  kubectl rollout status statefulset/postgres -n vigil --timeout=180s
                   kubectl apply -f iac/k8s/03-apps.yaml
                   kubectl apply -f iac/k8s/04-ingress.yaml
                   kubectl apply -f iac/k8s/05-backend-config.yaml
