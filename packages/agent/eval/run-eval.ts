@@ -1,12 +1,18 @@
 import * as fs from 'fs/promises';
 import * as path from 'path';
 import { runTestCase, TestCase, TestCaseResult } from './harness.js';
+import { runOfflineTestCase } from './offlineRunner.js';
 import { prisma, pool } from '../prisma.js';
 
 async function main() {
     process.env.AGENT_EVAL = 'true';
+    const isOffline = process.env.AGENT_EVAL_OFFLINE === 'true';
+
     console.log('==================================================');
     console.log('            VIGIL AGENT EVALUATION SUITE          ');
+    console.log(
+        `            MODE: ${isOffline ? 'OFFLINE (pgvector + FTS + deterministic RCA)' : 'LIVE (Gemini LLM)'}`
+    );
     console.log('==================================================');
 
     const testCasesDir = path.resolve(process.cwd(), 'packages', 'agent', 'eval', 'test-cases');
@@ -19,7 +25,7 @@ async function main() {
         process.exit(1);
     }
 
-    const jsonFiles = files.filter((f) => f.endsWith('.json'));
+    const jsonFiles = files.filter((f) => f.endsWith('.json')).sort();
     if (jsonFiles.length === 0) {
         console.log('No JSON test cases found.');
         process.exit(0);
@@ -34,9 +40,11 @@ async function main() {
         try {
             const content = await fs.readFile(filePath, 'utf-8');
             const testCase: TestCase = JSON.parse(content);
-            const result = await runTestCase(testCase);
+            const result = isOffline
+                ? await runOfflineTestCase(testCase)
+                : await runTestCase(testCase);
             results.push(result);
-        } catch (err: any) {
+        } catch (err: unknown) {
             console.error(`Error processing test case file ${file}:`, err);
             results.push({
                 testCaseId: file,
@@ -51,7 +59,7 @@ async function main() {
                     hallucinationDetected: false,
                     overallScore: 0,
                 },
-                error: err.message || String(err),
+                error: err instanceof Error ? err.message : String(err),
             });
         }
     }

@@ -1,0 +1,87 @@
+name: PR Check (Build, Test & Agent Eval)
+
+on:
+    pull_request:
+        branches:
+            - main
+            - master
+    workflow_dispatch:
+
+permissions:
+    contents: read
+
+jobs:
+    pr-check:
+        name: Typecheck, Build, Unit Tests & Agent Eval
+        runs-on: ubuntu-latest
+
+        services:
+            postgres:
+                image: pgvector/pgvector:pg15
+                env:
+                    POSTGRES_USER: docker
+                    POSTGRES_PASSWORD: admin
+                    POSTGRES_DB: vigil
+                ports:
+                    - 5433:5432
+                options: >-
+                    --health-cmd "pg_isready -U docker -d vigil"
+                    --health-interval 10s
+                    --health-timeout 5s
+                    --health-retries 5
+
+        env:
+            DATABASE_URL: postgresql://docker:admin@localhost:5433/vigil?schema=public
+            VIGIL_ENCRYPTION_KEY: 0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef
+
+        steps:
+            - name: Checkout Code
+              uses: actions/checkout@v4
+
+            - name: Set up Node.js 22
+              uses: actions/setup-node@v4
+              with:
+                  node-version: '22'
+                  cache: 'npm'
+                  cache-dependency-path: |
+                      package-lock.json
+                      packages/api/package-lock.json
+                      packages/app/package-lock.json
+                      packages/web/package-lock.json
+
+            - name: Install Dependencies
+              run: |
+                  npm ci --onnxruntime-node-install-cuda=skip
+                  npm ci --prefix packages/api --onnxruntime-node-install-cuda=skip
+                  npm ci --prefix packages/app
+                  npm ci --prefix packages/web
+
+            - name: Generate Prisma Client
+              run: npx prisma generate
+
+            - name: Typecheck & Build All Packages
+              run: |
+                  npm run typecheck
+                  npm run build --prefix packages/api
+                  npm run build --prefix packages/app
+                  npm run build --prefix packages/web
+
+            - name: Run Unit & Integration Tests
+              run: npm test
+
+            - name: Run Database Migrations & Seed
+              run: |
+                  npx prisma migrate deploy
+                  npm run db-seed
+
+            - name: Run Agent Evaluation Suite
+              env:
+                  GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
+              run: |
+                  if [ -z "${GEMINI_API_KEY:-}" ]; then
+                    echo "GEMINI_API_KEY is not set (e.g., fork PR); running offline eval runner against pgvector + tsvector."
+                    AGENT_EVAL_OFFLINE=true npm run agent-eval
+                  else
+                    echo "GEMINI_API_KEY is present; running live agent eval suite."
+                    AGENT_EVAL_OFFLINE=false npm run agent-eval
+                  fi

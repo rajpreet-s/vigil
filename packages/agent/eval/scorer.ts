@@ -35,9 +35,7 @@ export function scoreIncident(groundTruth: GroundTruth, actual: Incident): Score
     }
 
     // 3. Confidence Calibration
-    // Calibration rule: If root cause is correct, we match expected confidence.
-    // If root cause is incorrect, confidence must not be HIGH (should be calibrated down).
-    let confidenceCalibrated = false;
+    let confidenceCalibrated: boolean;
     if (rootCauseCorrect) {
         confidenceCalibrated = actual.confidence === groundTruth.expected_confidence;
     } else {
@@ -47,30 +45,23 @@ export function scoreIncident(groundTruth: GroundTruth, actual: Incident): Score
     // 4. Fix Step Relevance
     const fixSteps = (actual.fix_steps as string[]) ?? [];
     const allText = [...fixSteps, actual.rca_summary ?? ''].join(' ').toLowerCase();
-    
+
     let fixStepRelevance = 0;
     const expectedKeywords = groundTruth.expected_fix_keywords;
     if (expectedKeywords.length > 0) {
-        const keywordsFound = expectedKeywords.filter((kw) => 
+        const keywordsFound = expectedKeywords.filter((kw) =>
             allText.includes(kw.toLowerCase())
         ).length;
         fixStepRelevance = keywordsFound / expectedKeywords.length;
     }
 
     // 5. Hallucination Detection
-    // Checks if any of the forbidden keywords/services are mentioned in the output.
     const forbiddenList = groundTruth.should_not_mention;
-    const hallucinationDetected = forbiddenList.some((word) => 
+    const hallucinationDetected = forbiddenList.some((word) =>
         allText.includes(word.toLowerCase())
     );
 
     // 6. Overall Weighted Score
-    // Weight breakdown:
-    //   - Root cause accuracy: 40%
-    //   - Cascade completeness: 20%
-    //   - Confidence calibration: 15%
-    //   - Fix steps relevance: 15%
-    //   - Absence of hallucinations: 10%
     const overallScore =
         (rootCauseCorrect ? 0.40 : 0) +
         (cascadeCompleteness * 0.20) +

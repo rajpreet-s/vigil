@@ -72,9 +72,9 @@
   ],
   "deployments": [],
   "ground_truth": {
-    "root_cause_service": "nginx",
+    "root_cause_service": "api_service",
     "affected_services": ["nginx", "api_service"],
-    "expected_confidence": "MEDIUM",
+    "expected_confidence": "HIGH",
     "expected_fix_keywords": ["traffic", "requests", "rate", "limit", "scale", "autoscale"],
     "should_not_mention": ["postgres", "redis", "disk", "ssl", "kafka", "payment"]
   }

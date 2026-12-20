@@ -56,7 +56,7 @@
 | Core Stack | Technologies |
 | :--- | :--- |
 | **Backend & Ingestion** | TypeScript · Fastify · Prisma · PostgreSQL · OpenAPI / Swagger UI |
-| **Agentic Workflow** | LangGraph.js · Google Gemini API · ChromaDB Vector Store |
+| **Agentic Workflow** | LangGraph.js · Google Gemini API · pgvector + tsvector Hybrid Search |
 | **Web Dashboard** | React (Vite) · Tailwind CSS · Topology Graph Visualizer |
 | **Integrations** | Alertmanager Webhooks · Slack Web API & Block Kit Interactive Modals |
 
@@ -75,7 +75,7 @@ Vigil is that missing layer. It sits between Alertmanager and your team, groupin
 | ❌ 40 disjointed alert notifications flooding your phone |  **Single incident thread** grouping all related alerts |
 | ❌ Guessing which alert fired first amidst clock skews |  **Directed acyclic graph (DAG)** traversal identifies true root cause |
 | ❌ Hunting through git history to see what deployed recently |  **Automated deploy correlation window** pinpoints suspicious changes |
-| ❌ Searching through outdated wikis for runbooks at 2am |  **Semantic vector search (ChromaDB)** injects exact runbook steps |
+| ❌ Searching through outdated wikis for runbooks at 2am |  **Hybrid pgvector + FTS search (RRF)** injects exact runbook steps |
 
 > [!NOTE]
 > **What Vigil is not:** A Datadog replacement, a generic APM platform, or a PagerDuty competitor. Vigil is a focused, high-precision incident correlation and RCA layer.
@@ -138,7 +138,7 @@ From this package, the model formats the standard **Q1–Q4 incident report**:
 ### Prerequisites
 
 - **Node.js:** `v20+`
-- **Docker & Docker Compose:** For running PostgreSQL and ChromaDB
+- **Docker & Docker Compose:** For running PostgreSQL (`pgvector/pgvector:pg15`)
 - **Google Gemini API Key:** For evidence synthesis
 - **Google OAuth 2.0 Credentials:** (Optional) for Dashboard authentication
 - **Slack App:** With `chat:write` scope and a signing secret
@@ -156,9 +156,8 @@ cp .env.example .env
 Configure your `.env` credentials:
 
 ```bash
-# Database & Vector DB
+# Database (PostgreSQL with pgvector)
 DATABASE_URL="postgresql://docker:admin@localhost:5433/vigil?schema=public"
-CHROMA_URL="http://localhost:8000"
 
 # LLM & Slack Credentials
 GEMINI_API_KEY="your-gemini-api-key"
@@ -181,14 +180,14 @@ FRONTEND_URL="http://localhost:5174"
 # 1. Install dependencies
 npm install
 
-# 2. Spin up PostgreSQL and ChromaDB containers
+# 2. Spin up PostgreSQL (pgvector) container
 npm run docker:up
 
 # 3. Apply Prisma database schema & sync client
 npm run db-sync
 
-# 4. Seed vector embeddings for default runbooks
-npm run chroma-setup
+# 4. Seed 768-dim Gemini embeddings + tsvector index for org runbooks
+npm run runbooks-seed
 
 # 5. Start Fastify API (port 8080)
 npm run start-api
@@ -210,8 +209,7 @@ npm run start-web
 | **Web Dashboard** | [`http://localhost:5174`](http://localhost:5174) | Incident Command, Causal Explorer, Topology Manager |
 | **Fastify API** | [`http://localhost:8080`](http://localhost:8080) | Ingestion Webhook (`/api/webhook`), Swagger UI (`/docs`) |
 | **LangGraph Agent** | `http://localhost:3001` | Async incident reasoning and Slack dispatcher |
-| **ChromaDB** | `http://localhost:8000` | Vector storage for embedded runbook chunks |
-| **PostgreSQL** | `localhost:5433` | Primary relational datastore (Incidents, Orgs, Users) |
+| **PostgreSQL (`pgvector`)** | `localhost:5433` | Primary relational, `vector(768)` HNSW & `tsvector` GIN datastore |
 
 ### 4. Topology Configuration
 
@@ -257,6 +255,16 @@ npm run agent-eval
 
 *The harness detects `AGENT_EVAL=true` and automatically routes calls to `gemini-flash-lite` to keep evaluation fast and cost-effective.*
 
+### Runbook Retrieval Recall Benchmark (`Hybrid RRF` vs. Baselines)
+
+Measured via `npx vitest run packages/agent/runbooks` across all 8 corpus runbooks (`user-files/runbooks/*.md`, 18 queries spanning exact-token identifiers, semantic/synonym paraphrases, and mixed service queries) with strict `org_id` isolation:
+
+| Retrieval Mode | Recall@3 | MRR | Notes |
+| :--- | :---: | :---: | :--- |
+| **Hybrid RRF (`pgvector` + `tsvector` + service boost)** | **1.000 (100.0%)** | **1.000** | Combines cosine vector rank and `ts_rank_cd` lexical rank (`k=60`) |
+| **Vector-Only (`pgvector` cosine)** | 0.944 (94.4%) | 0.914 | Captures synonyms/paraphrases; can miss low-frequency exact flags/SQL tokens |
+| **Keyword-Only (`tsvector` BM25 / `ts_rank_cd`)** | 0.500 (50.0%) | 0.500 | Exact identifier match; misses semantic paraphrases without exact term overlap |
+
 ---
 
 ## Project Status
@@ -273,7 +281,7 @@ npm run agent-eval
 
 ## Design Decisions
 
-Why topology-aware correlation instead of sliding time windows? Why ChromaDB over pgvector? Why does the LLM execute only once?
+Why topology-aware correlation instead of sliding time windows? Why PostgreSQL `pgvector` + `tsvector` hybrid RRF over ChromaDB? Why does the LLM execute only once?
 
 Read the rationale behind every major architectural choice in **[DECISIONS.md](DECISIONS.md)**.
 
