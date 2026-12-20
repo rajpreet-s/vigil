@@ -96,7 +96,7 @@ export const CausalTimeline: React.FC = () => {
             <div className="relative border-l-2 border-surface-container-high ml-3 pl-4 sm:pl-5 space-y-4 pt-1">
                 {groupedTimeline.map((item, idx) => {
                     const isLatest = idx === 0;
-                    let badgeEl = null;
+                    let badgeEl: React.ReactNode;
 
                     if (item.status === 'error') {
                         badgeEl = (

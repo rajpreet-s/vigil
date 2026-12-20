@@ -46,7 +46,7 @@ export const AgentTraceDag: React.FC<AgentTraceDagProps> = ({
         { id: 'load', label: 'load', desc: 'Telemetry Ingestion', icon: Database },
         { id: 'correlate', label: 'correlate', desc: 'Topology Graph Isolation', icon: Layers },
         { id: 'investigate', label: 'investigate', desc: 'Prometheus Metric Temporal Alignment', icon: Terminal },
-        { id: 'retrieval', label: 'retrieval', desc: 'ChromaDB Vector KB Retrieval', icon: Search },
+        { id: 'retrieval', label: 'retrieval', desc: 'pgvector + Full-Text Hybrid Retrieval', icon: Search },
         { id: 'rca', label: 'rca', desc: 'Gemini LLM Synthesis & Diagnosis', icon: BookOpen },
         { id: 'human_review', label: 'human review', desc: 'Slack Checkpoint & Sign-off', icon: User },
     ];

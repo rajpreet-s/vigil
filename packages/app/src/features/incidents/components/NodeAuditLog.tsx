@@ -58,6 +58,47 @@ export const NodeAuditLog: React.FC = () => {
                                     : (selectedIncident?.source || 'redis ➔ api_service')}
                             </div>
                         </div>
+
+                        {selectedIncident?.scoring_breakdown?.candidates &&
+                            selectedIncident.scoring_breakdown.candidates.length > 0 && (
+                                <div className="bg-surface-container-low/60 p-2.5 rounded-lg border border-surface-container-high/40 space-y-1.5 text-[10px]">
+                                    <div className="flex items-center justify-between">
+                                        <span className="text-secondary uppercase font-bold">
+                                            4-Factor Root-Cause Score
+                                        </span>
+                                        <span className="text-indigo-400 font-bold">
+                                            {selectedIncident.scoring_breakdown.selected_service ?? 'N/A'}
+                                        </span>
+                                    </div>
+                                    <div className="space-y-1.5 max-h-48 overflow-y-auto pr-1">
+                                        {selectedIncident.scoring_breakdown.candidates.map((cand) => (
+                                            <div
+                                                key={cand.anomaly_id}
+                                                className="p-2 rounded bg-surface-container-lowest border border-surface-container-high/50 space-y-1"
+                                            >
+                                                <div className="flex items-center justify-between">
+                                                    <span className="font-bold text-on-surface">
+                                                        {cand.service_name}{' '}
+                                                        <span className="text-secondary font-normal">
+                                                            ({cand.metric_name})
+                                                        </span>
+                                                    </span>
+                                                    <span className="text-primary font-bold">
+                                                        {cand.total_score}/100
+                                                    </span>
+                                                </div>
+                                                <div className="grid grid-cols-2 gap-x-2 gap-y-0.5 text-[9px] text-secondary">
+                                                    <span>Depth: {cand.topological_depth_score}/40</span>
+                                                    <span>for: {cand.for_duration_score}/25 ({cand.for_duration_seconds}s)</span>
+                                                    <span>Severity: {cand.severity_score}/20</span>
+                                                    <span>Deploy: {cand.deploy_proximity_score}/15</span>
+                                                </div>
+                                            </div>
+                                        ))}
+                                    </div>
+                                </div>
+                            )}
+
                         {selectedIncident?.ruled_out && selectedIncident.ruled_out.length > 0 && (
                             <div className="text-[10px] text-secondary">
                                 <span className="text-emerald-500 font-bold">Ruled Out: </span>
@@ -94,12 +135,16 @@ export const NodeAuditLog: React.FC = () => {
                     <div className="p-3 bg-surface-container-lowest border border-surface-container-high/60 rounded-xl space-y-2 text-[10px]">
                         <div className="flex items-center gap-2 text-cyan-500 text-[11px] font-bold">
                             <Search className="w-3.5 h-3.5" />
-                            <span>ChromaDB Vector Runbook Retrieval</span>
+                            <span>pgvector + Full-Text Hybrid Retrieval</span>
                         </div>
                         <div className="bg-surface-container-low/60 p-2.5 rounded-lg border border-surface-container-high/40 space-y-1">
-                            <div className="text-secondary">Matched Knowledge Document</div>
-                            <div className="text-on-surface font-semibold">PostgreSQL Connection Limits & Redis Outage Mitigation</div>
-                            <div className="text-emerald-500 text-[9px] font-bold">Vector Similarity: 0.94</div>
+                            <div className="text-secondary">Runbook Retrieval Engine</div>
+                            <div className="text-on-surface font-semibold">
+                                Org-scoped Reciprocal Rank Fusion (pgvector cosine + PostgreSQL tsvector)
+                            </div>
+                            <div className="text-emerald-500 text-[9px] font-bold">
+                                Tenant-isolated KB query for {selectedIncident?.source || selectedIncident?.impactedServices?.[0] || 'affected services'}
+                            </div>
                         </div>
                     </div>
                 </div>

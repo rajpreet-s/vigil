@@ -2,10 +2,106 @@ import { AgentStateSchema } from '../agentStateSchema.js';
 import { logger } from '../../shared/index.js';
 import { Anomaly, DeployEvent } from '@prisma/client';
 import { TopologyGraph } from '../../shared/topology/types.js';
+import type {
+    RootCauseCandidateScore,
+    RootCauseScoringBreakdown,
+} from '../../shared/types.js';
 
 const nodeLogger = logger.child({ context: 'correlate_node' });
 
+const SCORING_WEIGHTS = {
+    topological_depth: 40,
+    for_duration: 25,
+    severity: 20,
+    deploy_proximity: 15,
+} as const;
+
+const DURATION_UNIT_SECONDS: Record<string, number> = {
+    ms: 0.001,
+    s: 1,
+    m: 60,
+    h: 3600,
+    d: 86400,
+    w: 604800,
+    y: 31536000,
+};
+
 // ─── Pure helpers (exported for unit tests) ───────────────────────────────────
+
+/**
+ * Parses Prometheus `for:` duration strings or numeric `for_seconds` from raw_payload.
+ * Supports "30s", "5m", "1h30m", "500ms", numeric seconds, etc. Defaults to 0.
+ */
+export function parseForDurationSeconds(rawPayload: unknown): number {
+    if (!rawPayload || typeof rawPayload !== 'object') {
+        return 0;
+    }
+
+    const payload = rawPayload as Record<string, unknown>;
+    const labels =
+        payload.labels && typeof payload.labels === 'object'
+            ? (payload.labels as Record<string, unknown>)
+            : undefined;
+    const annotations =
+        payload.annotations && typeof payload.annotations === 'object'
+            ? (payload.annotations as Record<string, unknown>)
+            : undefined;
+
+    const candidates: unknown[] = [
+        payload.for_seconds,
+        payload.for,
+        labels?.for,
+        annotations?.for,
+    ];
+
+    for (const rawVal of candidates) {
+        const parsed = parseDurationValue(rawVal);
+        if (parsed !== null) {
+            return parsed;
+        }
+    }
+
+    return 0;
+}
+
+function parseDurationValue(val: unknown): number | null {
+    if (typeof val === 'number') {
+        return Number.isFinite(val) && val >= 0 ? val : null;
+    }
+    if (typeof val !== 'string') {
+        return null;
+    }
+
+    const trimmed = val.trim().toLowerCase();
+    if (!trimmed) {
+        return null;
+    }
+
+    if (/^\d+(?:\.\d+)?$/.test(trimmed)) {
+        const num = Number(trimmed);
+        return Number.isFinite(num) && num >= 0 ? num : null;
+    }
+
+    const fullDurationRegex = /^(?:\d+(?:\.\d+)?(?:ms|s|m|h|d|w|y))+$/;
+    if (!fullDurationRegex.test(trimmed)) {
+        return null;
+    }
+
+    const tokenRegex = /(\d+(?:\.\d+)?)(ms|s|m|h|d|w|y)/g;
+    let totalSeconds = 0;
+    let match: RegExpExecArray | null;
+    while ((match = tokenRegex.exec(trimmed)) !== null) {
+        const qty = Number(match[1]);
+        const unit = match[2];
+        const multiplier = DURATION_UNIT_SECONDS[unit];
+        if (!Number.isFinite(qty) || multiplier === undefined) {
+            return null;
+        }
+        totalSeconds += qty * multiplier;
+    }
+
+    return Math.max(0, totalSeconds);
+}
 
 /**
  * Topology-aware timeline.
@@ -19,7 +115,6 @@ export function buildCausalTimeline(rawAnomalies: Anomaly[], topology: TopologyG
     const anomalousServices = new Set<string>(rawAnomalies.map((a) => a.service_name));
 
     const connected = rawAnomalies.filter((anomaly) => {
-        // Direct 1-hop check first (fast path)
         const hasAnomalousUpstream = topology
             .getUpstream(anomaly.service_name)
             .some((s) => anomalousServices.has(s));
@@ -32,8 +127,6 @@ export function buildCausalTimeline(rawAnomalies: Anomaly[], topology: TopologyG
             return true;
         }
 
-        // Transitive multi-hop check: is this service connected to any other anomalous service
-        // via directed dependency (isUpstreamOf) or graph proximity (areConnected)?
         for (const otherService of anomalousServices) {
             if (otherService === anomaly.service_name) continue;
 
@@ -55,102 +148,206 @@ export function buildCausalTimeline(rawAnomalies: Anomaly[], topology: TopologyG
 /**
  * Topology-free timeline.
  *
- * Used when no topology graph is available. We cannot reason about dependency
- * edges so we include ALL raw anomalies sorted purely by time. Nothing is
- * dropped — the LLM in rca_node must do the structural reasoning.
+ * Used when no topology graph is available. Includes all raw anomalies sorted by time.
  */
 export function buildCausalTimelineWithoutTopology(rawAnomalies: Anomaly[]): Anomaly[] {
     return [...rawAnomalies].sort((a, b) => a.detected_at.getTime() - b.detected_at.getTime());
 }
 
+function scoreSeverity(severity: unknown): number {
+    switch (String(severity ?? '').toUpperCase()) {
+        case 'CRITICAL':
+            return 20;
+        case 'WARNING':
+            return 12;
+        case 'INFO':
+            return 5;
+        default:
+            return 12;
+    }
+}
+
+function round2(n: number): number {
+    return Math.round(n * 100) / 100;
+}
+
 /**
- * Picks the root cause candidate and computes confidence.
- *
- * Both values are derived together so the decision tree only runs once.
- *
- * Decision tree:
- *
- *  No anomalies                          → candidate: null,    confidence: LOW
- *  Single anomaly                        → candidate: the one, confidence: MEDIUM
- *  No topology (multiple anomalies)      → candidate: earliest, confidence: LOW
- *  Topology + empty connected chain      → candidate: earliest raw, confidence: MEDIUM
- *  Topology + chain, no anomalous upstream on candidate → confidence: HIGH
- *  Topology + chain, anomalous upstream exists          → confidence: MEDIUM
+ * 4-factor topological root-cause scoring:
+ *   1. topological_depth_score (0..40)
+ *   2. for_duration_score      (0..25)
+ *   3. severity_score          (0..20)
+ *   4. deploy_proximity_score  (0..15)
  */
 export function pickRootCause(
     causalTimeline: Anomaly[],
     rawAnomalies: Anomaly[],
-    topology: TopologyGraph | null
-): { candidate: Anomaly | null; confidence: 'HIGH' | 'MEDIUM' | 'LOW' } {
+    topology: TopologyGraph | null,
+    recentDeployments: DeployEvent[] = [],
+    deployWindowMinutes: number = 30
+): {
+    candidate: Anomaly | null;
+    confidence: 'HIGH' | 'MEDIUM' | 'LOW';
+    scoringBreakdown: RootCauseScoringBreakdown;
+} {
     if (rawAnomalies.length === 0) {
-        return { candidate: null, confidence: 'LOW' };
+        return {
+            candidate: null,
+            confidence: 'LOW',
+            scoringBreakdown: {
+                algorithm: 'topological-weighted-v1',
+                selected_service: null,
+                confidence: 'LOW',
+                weights: { ...SCORING_WEIGHTS },
+                candidates: [],
+            },
+        };
     }
 
-    // Single anomaly — trivially the root regardless of topology.
-    // MEDIUM: only one data point; LLM can still reason about it.
-    if (rawAnomalies.length === 1) {
-        return { candidate: rawAnomalies[0], confidence: 'MEDIUM' };
-    }
+    const useTopologyTimeline = Boolean(topology && causalTimeline.length > 0);
+    const candidatePool = useTopologyTimeline ? causalTimeline : rawAnomalies;
+    const poolServices = new Set<string>(candidatePool.map((a) => a.service_name));
 
-    // No topology — all we have is time ordering. Pick the earliest anomaly
-    // but flag LOW confidence so rca_node knows it must work harder.
-    if (!topology) {
-        const earliest = [...rawAnomalies].sort(
-            (a, b) => a.detected_at.getTime() - b.detected_at.getTime()
-        )[0];
-        return { candidate: earliest, confidence: 'LOW' };
-    }
+    const windowMs = Math.max(1, deployWindowMinutes) * 60 * 1000;
 
-    // Topology exists but connected chain is empty — every anomaly was
-    // isolated in the graph (no anomalous neighbours). Fall back to the
-    // earliest raw anomaly. MEDIUM: we have topology context but couldn't
-    // connect any services structurally.
-    if (causalTimeline.length === 0) {
-        const earliest = [...rawAnomalies].sort(
-            (a, b) => a.detected_at.getTime() - b.detected_at.getTime()
-        )[0];
-        return { candidate: earliest, confidence: 'MEDIUM' };
-    }
-
-    // Normal case: topology + connected chain.
-    // causalTimeline[0] is the earliest service in the causal chain.
-    // Check if anything upstream of it (direct or transitive) is also anomalous.
-    const candidate = causalTimeline[0];
-
-    const anomalousServices = new Set<string>(rawAnomalies.map((a) => a.service_name));
-    const hasAnomalousUpstream = [...anomalousServices].some((s) => {
-        if (s === candidate.service_name) return false;
-        return (
-            topology.getUpstream(candidate.service_name).includes(s) ||
-            topology.isUpstreamOf(s, candidate.service_name)
-        );
+    // Precompute for_duration and effective onset across candidatePool
+    const precomputed = candidatePool.map((anomaly) => {
+        const forSec = parseForDurationSeconds(anomaly.raw_payload);
+        const detectedMs = anomaly.detected_at.getTime();
+        const effectiveOnsetMs = detectedMs - forSec * 1000;
+        return { anomaly, forSec, detectedMs, effectiveOnsetMs };
     });
 
-    if (!hasAnomalousUpstream) {
-        // Earliest in the chain AND nothing upstream is anomalous.
-        // This service can't blame anyone — strongest possible signal.
-        return { candidate, confidence: 'HIGH' };
+    const minEffectiveOnsetMs = Math.min(...precomputed.map((p) => p.effectiveOnsetMs));
+
+    const scoredEntries = precomputed.map(({ anomaly, forSec, detectedMs, effectiveOnsetMs }) => {
+        let anomalousUpstreamCount = 0;
+        let anomalousDownstreamCount = 0;
+
+        if (topology && useTopologyTimeline) {
+            for (const otherService of poolServices) {
+                if (otherService === anomaly.service_name) continue;
+                if (
+                    topology.isUpstreamOf(otherService, anomaly.service_name) ||
+                    topology.getUpstream(anomaly.service_name).includes(otherService)
+                ) {
+                    anomalousUpstreamCount++;
+                }
+                if (
+                    topology.isUpstreamOf(anomaly.service_name, otherService) ||
+                    topology.getDownstream(anomaly.service_name).includes(otherService)
+                ) {
+                    anomalousDownstreamCount++;
+                }
+            }
+        }
+
+        // 1. Topological depth score (0..40)
+        let topologicalDepthScore = 0;
+        if (topology && useTopologyTimeline) {
+            if (anomalousUpstreamCount === 0) {
+                topologicalDepthScore = 30 + Math.min(10, anomalousDownstreamCount * 5);
+            } else {
+                topologicalDepthScore = Math.max(0, 20 - anomalousUpstreamCount * 10);
+            }
+        }
+
+        // 2. For duration & effective onset earliness score (0..25)
+        const sustainedComponent = Math.min(15, (forSec / 300) * 15);
+        const onsetLagMs = Math.max(0, effectiveOnsetMs - minEffectiveOnsetMs);
+        const earlinessComponent = 10 * Math.max(0, 1 - onsetLagMs / (10 * 60 * 1000));
+        const forDurationScore = round2(Math.min(25, sustainedComponent + earlinessComponent));
+
+        // 3. Severity score (0..20)
+        const severityScore = scoreSeverity(anomaly.severity);
+
+        // 4. Deploy proximity score (0..15)
+        let deployProximityScore = 0;
+        let smallestLagMs: number | null = null;
+        for (const dep of recentDeployments) {
+            if (dep.service_name !== anomaly.service_name) continue;
+            const lagMs = detectedMs - dep.deployed_at.getTime();
+            if (lagMs >= 0 && lagMs <= windowMs) {
+                if (smallestLagMs === null || lagMs < smallestLagMs) {
+                    smallestLagMs = lagMs;
+                }
+            }
+        }
+        if (smallestLagMs !== null) {
+            deployProximityScore = round2(15 * (1 - 0.5 * (smallestLagMs / windowMs)));
+        }
+
+        const totalScore = round2(
+            Math.min(
+                100,
+                topologicalDepthScore + forDurationScore + severityScore + deployProximityScore
+            )
+        );
+
+        const scoreEntry: RootCauseCandidateScore = {
+            service_name: anomaly.service_name,
+            metric_name: anomaly.metric_name,
+            anomaly_id: anomaly.id,
+            severity: String(anomaly.severity),
+            detected_at: anomaly.detected_at.toISOString(),
+            effective_onset_at: new Date(effectiveOnsetMs).toISOString(),
+            for_duration_seconds: forSec,
+            anomalous_upstream_count: anomalousUpstreamCount,
+            anomalous_downstream_count: anomalousDownstreamCount,
+            topological_depth_score: topologicalDepthScore,
+            for_duration_score: forDurationScore,
+            severity_score: severityScore,
+            deploy_proximity_score: deployProximityScore,
+            total_score: totalScore,
+        };
+
+        return { anomaly, effectiveOnsetMs, detectedMs, scoreEntry };
+    });
+
+    scoredEntries.sort((a, b) => {
+        if (b.scoreEntry.total_score !== a.scoreEntry.total_score) {
+            return b.scoreEntry.total_score - a.scoreEntry.total_score;
+        }
+        if (a.effectiveOnsetMs !== b.effectiveOnsetMs) {
+            return a.effectiveOnsetMs - b.effectiveOnsetMs;
+        }
+        if (a.detectedMs !== b.detectedMs) {
+            return a.detectedMs - b.detectedMs;
+        }
+        return a.scoreEntry.anomalous_upstream_count - b.scoreEntry.anomalous_upstream_count;
+    });
+
+    const winner = scoredEntries[0]!;
+
+    let confidence: 'HIGH' | 'MEDIUM' | 'LOW';
+    if (rawAnomalies.length === 1) {
+        confidence = 'MEDIUM';
+    } else if (!topology) {
+        confidence = 'LOW';
+    } else if (causalTimeline.length === 0) {
+        confidence = 'MEDIUM';
+    } else if (winner.scoreEntry.anomalous_upstream_count === 0) {
+        confidence = 'HIGH';
     } else {
-        // Earliest in the chain but something upstream is also anomalous.
-        // The true root may sit further up; LLM should investigate the full
-        // causalTimeline.
-        return { candidate, confidence: 'MEDIUM' };
+        confidence = 'MEDIUM';
     }
+
+    const scoringBreakdown: RootCauseScoringBreakdown = {
+        algorithm: 'topological-weighted-v1',
+        selected_service: winner.anomaly.service_name,
+        confidence,
+        weights: { ...SCORING_WEIGHTS },
+        candidates: scoredEntries.map((e) => e.scoreEntry),
+    };
+
+    return {
+        candidate: winner.anomaly,
+        confidence,
+        scoringBreakdown,
+    };
 }
 
 // ─── Deploy correlation ───────────────────────────────────────────────────────
 
-/**
- * Checks whether any anomaly in the incident has a deploy on its service
- * within 30 minutes before its detected_at timestamp.
- *
- * When a match is found, returns a structured plain-text summary designed to
- * be embedded directly into the rca_node LLM prompt. The format surfaces the
- * fields the LLM needs most: what changed (PR title, files), who deployed it,
- * and the exact time gap between deploy and anomaly.
- *
- * Returns null when no deploy correlates with any anomaly in the window.
- */
 export function buildDeployCorrelation(
     rawAnomalies: Anomaly[],
     recentDeployments: DeployEvent[],
@@ -164,9 +361,6 @@ export function buildDeployCorrelation(
         const anomalyTime = anomaly.detected_at.getTime();
         const windowStart = anomalyTime - WINDOW_MS;
 
-        // Find all deploys on this service that landed inside the window.
-        // A deploy must precede the anomaly (deployed_at < detected_at) to be
-        // causal — a deploy that happened after can't have caused it.
         const matchingDeploys = recentDeployments.filter(
             (d) =>
                 d.service_name === anomaly.service_name &&
@@ -180,8 +374,7 @@ export function buildDeployCorrelation(
             const lagSec = lagSeconds % 60;
             const lagLabel = lagMin > 0 ? `${lagMin}m ${lagSec}s` : `${lagSec}s`;
 
-            // files_changed is stored as JSON (string[]) — parse it safely.
-            let files: string[] = [];
+            let files: string[];
             try {
                 const raw = deploy.files_changed;
                 files = Array.isArray(raw) ? (raw as string[]) : JSON.parse(raw as string);
@@ -223,10 +416,6 @@ export async function correlate_node(
         'correlate_node: starting anomaly correlation'
     );
 
-    // ── Build causal timeline ─────────────────────────────────────────────────
-    // When topology is unavailable, degrade gracefully instead of crashing:
-    // include all anomalies sorted by time and signal LOW confidence so the
-    // downstream rca_node knows it must do heavier LLM reasoning.
     let causalTimeline: Anomaly[];
 
     if (topology) {
@@ -249,21 +438,22 @@ export async function correlate_node(
         causalTimeline = buildCausalTimelineWithoutTopology(rawAnomalies);
     }
 
-    // ── Root cause candidate + confidence ─────────────────────────────────────
-    const { candidate: rootCauseCandidate, confidence } = pickRootCause(
+    const windowMinutes = state.orgConfig?.deployWindowMinutes ?? 30;
+    const { candidate: rootCauseCandidate, confidence, scoringBreakdown } = pickRootCause(
         causalTimeline,
         rawAnomalies,
-        topology ?? null
+        topology ?? null,
+        recentDeployments,
+        windowMinutes
     );
 
-    // ── Deploy correlation ────────────────────────────────────────────────────
-    const windowMinutes = state.orgConfig?.deployWindowMinutes ?? 30;
     const deployCorrelation = buildDeployCorrelation(rawAnomalies, recentDeployments, windowMinutes);
 
     nodeLogger.info(
         {
             rootCauseCandidate: rootCauseCandidate?.service_name ?? null,
             confidence,
+            topScore: scoringBreakdown.candidates[0]?.total_score ?? null,
             deployCorrelation: deployCorrelation !== null ? 'found' : 'none',
             timeline: causalTimeline.map((a) => ({
                 service: a.service_name,
@@ -277,6 +467,7 @@ export async function correlate_node(
         causalTimeline,
         rootCauseCandidate,
         confidence,
+        scoringBreakdown,
         deployCorrelation,
     };
 }

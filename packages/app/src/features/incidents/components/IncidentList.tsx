@@ -63,6 +63,9 @@ export const IncidentList: React.FC<IncidentListProps> = ({
             timestamp: new Date(inc.started_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             alertsCount: inc.anomaly_count,
             servicesAffected: inc.services_affected,
+            mttrSeconds: inc.mttr_seconds ?? null,
+            isFlapping: Boolean(inc.is_flapping),
+            flapCount: inc.flap_count ?? 0,
             summarySnippet: (parsed?.cleanSummary || parsed?.q1WhatBroke || '').split('\n')[0].replace(/^•\s*/, ''),
         };
     });
@@ -208,6 +211,18 @@ export const IncidentList: React.FC<IncidentListProps> = ({
                                         {inc.shortId}
                                     </span>
                                     <div className="flex items-center gap-1.5">
+                                        {inc.isFlapping && (
+                                            <span className="text-[9px] font-mono px-1.5 py-0.5 rounded font-bold bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30">
+                                                FLAPPING
+                                            </span>
+                                        )}
+                                        {inc.mttrSeconds != null && (
+                                            <span className="text-[9px] font-mono px-1.5 py-0.5 rounded font-semibold bg-sky-500/10 text-sky-600 dark:text-sky-400 border border-sky-500/20">
+                                                {inc.mttrSeconds < 60
+                                                    ? `${inc.mttrSeconds}s`
+                                                    : `${Math.round(inc.mttrSeconds / 60)}m`}
+                                            </span>
+                                        )}
                                         {inc.status === 'resolved' ? (
                                             <span className="text-[10px] font-mono px-2 py-0.5 rounded font-semibold bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20">
                                                 RESOLVED

@@ -4,10 +4,10 @@ import { HumanMessage, SystemMessage, AIMessage, ToolMessage } from '@langchain/
 import type { StructuredToolInterface } from '@langchain/core/tools';
 import { invokeLlmWithRetryAndFallback } from '../llm.js';
 import {
-    queryPrometheusRangeTool,
-    queryRelatedMetricsTool,
-    getMetricBaselineTool,
-    getRecentDeploymentsTool,
+    makeQueryPrometheusRangeTool,
+    makeQueryRelatedMetricsTool,
+    makeGetMetricBaselineTool,
+    makeGetRecentDeploymentsTool,
     makeGetBlastRadiusTool,
 } from '../tools/investigationTools.js';
 
@@ -53,11 +53,22 @@ export async function investigate_node(
     );
 
     // ── Build tools list ──────────────────────────────────────────────────────
+    const earliestAnomalyTime =
+        rawAnomalies.length > 0
+            ? rawAnomalies.reduce(
+                  (min, a) => (a.detected_at < min ? a.detected_at : min),
+                  rawAnomalies[0].detected_at
+              )
+            : null;
+    const anchorTime = state.incidentStartedAt ?? earliestAnomalyTime ?? new Date();
+    const prometheusUrl = state.orgConfig?.prometheusUrl ?? null;
+    const orgId = state.orgConfig?.orgId ?? null;
+
     const tools: StructuredToolInterface[] = [
-        queryPrometheusRangeTool,
-        queryRelatedMetricsTool,
-        getMetricBaselineTool,
-        getRecentDeploymentsTool,
+        makeQueryPrometheusRangeTool(prometheusUrl, anchorTime),
+        makeQueryRelatedMetricsTool(prometheusUrl),
+        makeGetMetricBaselineTool(prometheusUrl),
+        makeGetRecentDeploymentsTool(orgId, anchorTime),
         makeGetBlastRadiusTool(topology ?? null),
     ];
 

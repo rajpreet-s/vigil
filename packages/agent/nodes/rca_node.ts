@@ -1,9 +1,9 @@
 import { AgentStateSchema } from '../agentStateSchema.js';
 import { logger } from '../../shared/index.js';
-import { SystemMessage, HumanMessage, AIMessage } from '@langchain/core/messages';
+import { SystemMessage, HumanMessage } from '@langchain/core/messages';
 import { prisma } from '../prisma.js';
 import { AgentError } from '../errors.js';
-import { Anomaly } from '@prisma/client';
+import { Anomaly, Prisma } from '@prisma/client';
 import type { TopologyGraph } from '../../shared/topology/types.js';
 import { invokeLlmWithRetryAndFallback } from '../llm.js';
 
@@ -15,19 +15,6 @@ const nodeLogger = logger.child({ context: 'rca_node' });
 const MAX_RUNBOOK_CHARS = 3_000;
 
 // ─── rca_node ─────────────────────────────────────────────────────────────────
-//
-// Final analysis node. Single LLM call — no tool loop.
-//
-// All evidence is already in state by the time this node runs:
-//   causalTimeline      → Q1: what broke, in order
-//   rootCauseCandidate  → Q2: the correlate_node best guess
-//   topology            → Q2: filtered neighbor subgraph of anomalous services
-//   deployCorrelation   → Q3: did a deploy precede the incident?
-//   investigationFindings → supplemental evidence from investigate_node (LOW confidence path)
-//   runbookChunks       → Q4: concrete fix commands
-//
-// Output: rcaSummary, fixSteps, rcaConfidence written to both state (for
-// downstream nodes) and the incidents DB row (for the Slack notification + UI).
 
 export async function rca_node(
     state: typeof AgentStateSchema.State
@@ -41,6 +28,7 @@ export async function rca_node(
         investigationFindings,
         topology,
         confidence,
+        scoringBreakdown,
     } = state;
 
     nodeLogger.info(
@@ -117,24 +105,28 @@ export async function rca_node(
     );
 
     // ── Persist to incidents table ────────────────────────────────────────────
-    // rcaSummary (prose join) and fix_steps go to DB; Q strings live in state.
     try {
         await prisma.incident.update({
             where: { id: incidentId },
             data: {
                 rca_summary: rcaSummary,
                 fix_steps: fixSteps,
-                // confidence column is 'HIGH' | 'MEDIUM' | 'LOW' — store the
-                // correlate_node categorical value; rcaConfidence (float) lives in state.
                 confidence: confidence ?? undefined,
                 root_cause_service: rootCauseCandidate?.service_name ?? undefined,
+                root_cause_metric: rootCauseCandidate
+                    ? ({
+                          metric: rootCauseCandidate.metric_name,
+                          at: rootCauseCandidate.detected_at.toISOString(),
+                      } as Prisma.InputJsonValue)
+                    : undefined,
+                scoring_breakdown: scoringBreakdown
+                    ? (scoringBreakdown as unknown as Prisma.InputJsonValue)
+                    : undefined,
             },
         });
 
         nodeLogger.info({ incidentId }, 'rca_node: incident row updated with RCA output');
     } catch (err) {
-        // DB write failure is non-fatal: the Slack notification can still be
-        // sent from state. Log as error so on-call can investigate the DB.
         nodeLogger.error(
             { incidentId, err },
             'rca_node: failed to persist RCA to DB — continuing with state output'
@@ -145,10 +137,6 @@ export async function rca_node(
 }
 
 // ─── buildSystemPrompt ────────────────────────────────────────────────────────
-//
-// Assembles all pre-computed evidence into a single structured prompt.
-// Each block maps to one of the 4 SRE questions so the LLM's job is purely
-// to structure the evidence, not to reason from scratch.
 
 interface PromptArgs {
     incidentId: string;
@@ -173,7 +161,6 @@ export function buildSystemPrompt({
     correlateConfidence,
     deployWindowMinutes = 30,
 }: PromptArgs): string {
-    // ── Q1 evidence: causal timeline ─────────────────────────────────────────
     const timelineText =
         causalTimeline.length > 0
             ? causalTimeline
@@ -184,23 +171,19 @@ export function buildSystemPrompt({
                   .join('\n')
             : '  (no causal timeline — no topology-connected anomalies found)';
 
-    // ── Q2 evidence: filtered topology subgraph ─────────────────────────────
-    // Only the direct neighbors of anomalous services — compact and LLM-readable.
-    // The LLM interprets dependency direction itself rather than receiving a
-    // pre-chosen path (which would be redundant with causalTimeline and would
-    // hide non-anomalous neighbors useful for blast-radius reasoning).
     const topologySubgraph = buildTopologySubgraph(causalTimeline, topology);
 
-    // ── Q4 evidence: runbook chunks ───────────────────────────────────────────
     const runbookText =
         runbookChunks.length > 0
             ? runbookChunks
                   .map((c, i) => {
                       const title = (c.metadata?.title as string) ?? `Chunk ${i + 1}`;
                       const match =
-                          c.metadata?.distance != null
-                              ? ` (${Math.round((1 - Number(c.metadata.distance)) * 100)}% match)`
-                              : '';
+                          c.metadata?.vectorSimilarity != null
+                              ? ` (${Math.round(Number(c.metadata.vectorSimilarity) * 100)}% vector similarity)`
+                              : c.metadata?.rrfScore != null || c.metadata?.score != null
+                                ? ` (RRF score: ${Number(c.metadata.rrfScore ?? c.metadata.score).toFixed(4)})`
+                                : '';
                       return `[${title}${match}]\n${c.content ?? ''}`;
                   })
                   .join('\n\n')
@@ -269,20 +252,6 @@ fixSteps RULES:
 }
 
 // ─── buildTopologySubgraph ────────────────────────────────────────────────────
-//
-// Builds a compact adjacency description scoped to the services in the causal
-// timeline. For each affected service we emit its direct upstream and downstream
-// neighbors (the full neighborhood, not just anomalous ones) so the LLM can:
-//   a) understand dependency direction
-//   b) see non-anomalous neighbors for blast-radius and rule-out reasoning
-//
-// This replaces the old buildTopologyPath() pre-computed string, which was
-// redundant with causalTimeline and hid the neighborhood context the LLM needs.
-//
-// Example output (5-10 lines regardless of total graph size):
-//   redis:            upstream: []  downstream: [session-service, cache-worker]
-//   session-service:  upstream: [redis]  downstream: [checkout, auth-service]
-//   checkout:         upstream: [session-service, postgres]  downstream: [order-service]
 
 export function buildTopologySubgraph(
     causalTimeline: Anomaly[],
@@ -306,14 +275,6 @@ export function buildTopologySubgraph(
 }
 
 // ─── parseRcaResponse ─────────────────────────────────────────────────────────
-//
-// Parses the LLM JSON response into the 4 per-question fields + rcaConfidence.
-// On parse failure falls back gracefully:
-//   - q1WhatBroke     → raw text (best-effort) or placeholder
-//   - q2WhatCausedIt  → placeholder
-//   - q3DidWeCauseIt  → placeholder
-//   - fixSteps        → []
-//   - rcaConfidence   → 0
 
 interface RcaOutput {
     q1WhatBroke: string;
@@ -328,7 +289,6 @@ export function parseRcaResponse(
     incidentId: string,
     deployWindowMinutes: number = 30
 ): RcaOutput {
-    // Strip markdown fences if the model ignores instructions
     const cleaned = rawText
         .replace(/^```(?:json)?\s*/i, '')
         .replace(/\s*```\s*$/, '')

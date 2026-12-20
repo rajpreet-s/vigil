@@ -1,12 +1,41 @@
 import type { FastifyPluginAsync } from 'fastify';
 import type { Prisma } from '@prisma/client';
 import { WebClient } from '@slack/web-api';
+import { decryptSecret } from '../lib/crypto.js';
 
 interface IncidentsQuery {
     cursor?: string;
     limit?: string;
     status?: string;
     severity?: string;
+}
+
+const VALID_INCIDENT_STATUSES = [
+    'OPEN',
+    'PENDING_REVIEW',
+    'APPROVED',
+    'DISMISSED',
+    'PROCESSING',
+    'FAILED',
+    'RESOLVED',
+] as const;
+
+function safeDecryptOrgSecret(
+    encrypted: string | null | undefined,
+    log: { warn: (obj: unknown, msg: string) => void },
+    field: string,
+    orgId: string
+): string | null {
+    if (!encrypted) return null;
+    try {
+        return decryptSecret(encrypted);
+    } catch (err) {
+        log.warn(
+            { err: err instanceof Error ? err.message : String(err), orgId, field },
+            'Failed to decrypt per-org Slack credential — failing closed'
+        );
+        return null;
+    }
 }
 
 const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
@@ -24,7 +53,10 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
                     properties: {
                         cursor: { type: 'string', description: 'Base64 encoded pagination cursor from nextCursor' },
                         limit: { type: 'string', description: 'Number of items to fetch (default: 20, max: 50)' },
-                        status: { type: 'string', description: 'Filter by incident status (OPEN, PENDING_REVIEW, APPROVED, DISMISSED, PROCESSING, FAILED)' },
+                        status: {
+                            type: 'string',
+                            description: 'Filter by incident status (OPEN, PENDING_REVIEW, APPROVED, DISMISSED, PROCESSING, FAILED, RESOLVED)',
+                        },
                         severity: { type: 'string', description: 'Filter by severity (CRITICAL, WARNING, INFO)' },
                     },
                 },
@@ -47,6 +79,10 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
                                         started_at: { type: 'string' },
                                         updated_at: { type: 'string' },
                                         resolved_at: { type: 'string', nullable: true },
+                                        mttr_seconds: { type: 'number', nullable: true },
+                                        auto_resolved: { type: 'boolean' },
+                                        is_flapping: { type: 'boolean' },
+                                        flap_count: { type: 'number' },
                                         anomaly_count: { type: 'number' },
                                     },
                                 },
@@ -69,33 +105,36 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
             },
         },
         async (request, reply) => {
-            const orgId = request.user.org_id;
+            const orgId = request.user?.org_id;
+            if (!orgId) {
+                return reply.status(401).send({ error: 'Unauthorized: missing organization context' });
+            }
 
             const { cursor, limit: limitStr, status, severity } = request.query as IncidentsQuery;
             const limit = Math.min(Math.max(parseInt(limitStr || '20', 10), 1), 50);
 
-            // Construct Prisma WHERE clause with mandatory org_id scoping if org_id is available
-            const whereClause: Prisma.IncidentWhereInput = {};
-            if (orgId) {
-                whereClause.org_id = orgId;
-            }
+            const whereClause: Prisma.IncidentWhereInput = {
+                org_id: orgId,
+            };
 
             if (status) {
-                whereClause.status = status as any;
+                whereClause.status = status.toUpperCase() as Prisma.EnumIncidentStatusFilter;
             }
 
             if (severity) {
                 whereClause.anomalies = {
                     some: {
-                        severity: severity.toUpperCase() as any,
+                        severity: severity.toUpperCase() as Prisma.EnumSeverityFilter,
                     },
                 };
             }
 
-            // Decode cursor if provided
             if (cursor) {
                 try {
-                    const decoded = JSON.parse(Buffer.from(cursor, 'base64').toString('utf-8'));
+                    const decoded = JSON.parse(Buffer.from(cursor, 'base64').toString('utf-8')) as {
+                        started_at?: string;
+                        id?: string;
+                    };
                     if (decoded.started_at && decoded.id) {
                         whereClause.OR = [
                             {
@@ -117,7 +156,6 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
             }
 
             try {
-                // Fetch page + 1 extra item to accurately calculate hasMore
                 const incidents = await fastify.prisma.incident.findMany({
                     where: whereClause,
                     take: limit + 1,
@@ -133,12 +171,12 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
                 });
 
                 const totalCount = await fastify.prisma.incident.count({
-                    where: orgId ? { org_id: orgId } : {},
+                    where: { org_id: orgId },
                 });
 
                 const activeCount = await fastify.prisma.incident.count({
                     where: {
-                        ...(orgId ? { org_id: orgId } : {}),
+                        org_id: orgId,
                         status: { in: ['OPEN', 'PENDING_REVIEW', 'PROCESSING'] },
                     },
                 });
@@ -169,6 +207,10 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
                     started_at: inc.started_at.toISOString(),
                     updated_at: inc.updated_at.toISOString(),
                     resolved_at: inc.resolved_at ? inc.resolved_at.toISOString() : null,
+                    mttr_seconds: inc.mttr_seconds ?? null,
+                    auto_resolved: inc.auto_resolved,
+                    is_flapping: inc.is_flapping,
+                    flap_count: inc.flap_count,
                     anomaly_count: inc._count.anomalies,
                 }));
 
@@ -204,14 +246,17 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
             },
         },
         async (request, reply) => {
-            const orgId = request.user.org_id;
+            const orgId = request.user?.org_id;
+            if (!orgId) {
+                return reply.status(401).send({ error: 'Unauthorized: missing organization context' });
+            }
             const { id } = request.params as { id: string };
 
             try {
                 const incident = await fastify.prisma.incident.findFirst({
                     where: {
                         id,
-                        ...(orgId ? { org_id: orgId } : {}),
+                        org_id: orgId,
                     },
                     include: {
                         anomalies: {
@@ -221,6 +266,9 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
                                 service_name: true,
                                 severity: true,
                                 detected_at: true,
+                                alert_status: true,
+                                resolved_at: true,
+                                flap_transitions: true,
                                 raw_payload: true,
                             },
                             orderBy: { detected_at: 'asc' },
@@ -235,18 +283,44 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
                     return reply.status(404).send({ error: 'Incident not found' });
                 }
 
-                // Construct timeline if not stored explicitly
-                let timeline = Array.isArray(incident.timeline) ? (incident.timeline as any[]) : [];
+                let timeline = Array.isArray(incident.timeline) ? (incident.timeline as unknown[]) : [];
                 if (timeline.length === 0 && incident.anomalies.length > 0) {
                     timeline = incident.anomalies.map((anom) => ({
-                        time: new Date(anom.detected_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+                        time: new Date(anom.detected_at).toLocaleTimeString([], {
+                            hour: '2-digit',
+                            minute: '2-digit',
+                            second: '2-digit',
+                        }),
                         event: `${anom.metric_name} alert triggered on ${anom.service_name}`,
-                        status: anom.severity === 'CRITICAL' ? 'error' : anom.severity === 'WARNING' ? 'warning' : 'info',
+                        status:
+                            anom.severity === 'CRITICAL'
+                                ? 'error'
+                                : anom.severity === 'WARNING'
+                                  ? 'warning'
+                                  : 'info',
                     }));
+
+                    for (const anom of incident.anomalies) {
+                        if (anom.alert_status === 'resolved' && anom.resolved_at) {
+                            timeline.push({
+                                time: new Date(anom.resolved_at).toLocaleTimeString([], {
+                                    hour: '2-digit',
+                                    minute: '2-digit',
+                                    second: '2-digit',
+                                }),
+                                event: `${anom.metric_name} resolved on ${anom.service_name}`,
+                                status: 'success',
+                            });
+                        }
+                    }
 
                     if (incident.rca_summary) {
                         timeline.push({
-                            time: new Date(incident.updated_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }),
+                            time: new Date(incident.updated_at).toLocaleTimeString([], {
+                                hour: '2-digit',
+                                minute: '2-digit',
+                                second: '2-digit',
+                            }),
                             event: 'Vigil Agent grouped alerts and finalized RCA report',
                             status: 'info',
                         });
@@ -258,7 +332,10 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
                     ? titleLine.replace(/^#+\s*/, '')
                     : `Outage on ${incident.services_affected.join(', ') || 'Service'}`;
 
-                const firstService = incident.services_affected.length > 0 ? incident.services_affected[0] : 'unknown-service';
+                const firstService =
+                    incident.services_affected.length > 0
+                        ? incident.services_affected[0]
+                        : 'unknown-service';
 
                 return reply.send({
                     id: incident.id,
@@ -270,16 +347,23 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
                     services_affected: incident.services_affected,
                     root_cause_service: incident.root_cause_service,
                     root_cause_metric: incident.root_cause_metric,
+                    scoring_breakdown: incident.scoring_breakdown ?? null,
                     rca_summary: incident.rca_summary,
                     causal_chain: incident.causal_chain,
                     blast_radius: incident.blast_radius,
                     ruled_out: incident.ruled_out,
                     fix_steps: incident.fix_steps,
                     notification_sent: incident.notification_sent,
-                    confidence: incident.confidence ? parseInt(incident.confidence.replace(/[^0-9]/g, '') || '90', 10) : 90,
+                    confidence: incident.confidence
+                        ? parseInt(incident.confidence.replace(/[^0-9]/g, '') || '90', 10)
+                        : 90,
                     started_at: incident.started_at.toISOString(),
                     updated_at: incident.updated_at.toISOString(),
                     resolved_at: incident.resolved_at ? incident.resolved_at.toISOString() : null,
+                    mttr_seconds: incident.mttr_seconds ?? null,
+                    auto_resolved: incident.auto_resolved,
+                    is_flapping: incident.is_flapping,
+                    flap_count: incident.flap_count,
                     alertsCount: incident._count.anomalies,
                     timeline,
                     anomalies: incident.anomalies,
@@ -297,7 +381,7 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
         {
             preHandler: [fastify.authenticate],
             schema: {
-                description: 'Update incident status (APPROVED/resolved, DISMISSED, etc.) or RCA report draft.',
+                description: 'Update incident status (APPROVED/RESOLVED, DISMISSED, etc.) or RCA report draft.',
                 tags: ['Incidents'],
                 params: {
                     type: 'object',
@@ -316,7 +400,10 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
             },
         },
         async (request, reply) => {
-            const orgId = request.user.org_id;
+            const orgId = request.user?.org_id;
+            if (!orgId) {
+                return reply.status(401).send({ error: 'Unauthorized: missing organization context' });
+            }
             const { id } = request.params as { id: string };
             const { status, rca_summary } = request.body as { status?: string; rca_summary?: string };
 
@@ -324,7 +411,7 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
                 const existing = await fastify.prisma.incident.findFirst({
                     where: {
                         id,
-                        ...(orgId ? { org_id: orgId } : {}),
+                        org_id: orgId,
                     },
                 });
 
@@ -332,51 +419,102 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
                     return reply.status(404).send({ error: 'Incident not found' });
                 }
 
-                const updateData: any = {};
+                const updateData: Prisma.IncidentUpdateInput = {};
                 if (status) {
                     const upperStatus = status.toUpperCase();
-                    if (['OPEN', 'PENDING_REVIEW', 'APPROVED', 'DISMISSED', 'PROCESSING', 'FAILED'].includes(upperStatus)) {
-                        updateData.status = upperStatus as any;
-                        if (upperStatus === 'APPROVED' || upperStatus === 'DISMISSED') {
-                            updateData.resolved_at = new Date();
+                    if ((VALID_INCIDENT_STATUSES as readonly string[]).includes(upperStatus)) {
+                        updateData.status = upperStatus as (typeof VALID_INCIDENT_STATUSES)[number];
+                        if (
+                            upperStatus === 'APPROVED' ||
+                            upperStatus === 'RESOLVED' ||
+                            upperStatus === 'DISMISSED'
+                        ) {
+                            const resolvedAt = new Date();
+                            updateData.resolved_at = resolvedAt;
+                            updateData.mttr_seconds = Math.max(
+                                0,
+                                Math.round(
+                                    (resolvedAt.getTime() - existing.started_at.getTime()) / 1000
+                                )
+                            );
                         }
-                        if (upperStatus === 'APPROVED') {
-                            let webhookUrl = process.env.SLACK_WEBHOOK_URL;
-                            if (existing.org_id) {
-                                const org = await fastify.prisma.organization.findUnique({
-                                    where: { id: existing.org_id },
-                                });
-                                if (org?.slack_webhook_url) {
-                                    webhookUrl = org.slack_webhook_url;
-                                }
-                            }
-                            const reportContent = rca_summary || existing.rca_summary || 'Incident marked resolved by operator.';
-                            const messageText = `[VIGIL INCIDENT RCA REPORT DISPATCHED]\nIncident ID: ${id} | Status: RESOLVED\n\n${reportContent}`;
 
-                            if (webhookUrl && webhookUrl.startsWith('https://hooks.slack.com/')) {
-                                try {
-                                    await fetch(webhookUrl, {
-                                        method: 'POST',
-                                        headers: { 'Content-Type': 'application/json' },
-                                        body: JSON.stringify({ text: messageText }),
-                                    });
-                                    updateData.notification_sent = true;
-                                } catch (slackErr) {
-                                    fastify.log.error(slackErr, `Failed to dispatch Slack webhook for incident ${id}`);
-                                }
-                            } else {
-                                const botToken = process.env.SLACK_BOT_TOKEN;
-                                const targetChannel = process.env.SLACK_INCIDENTS_CHANNEL || process.env.SLACK_ONCALL_USER_ID;
-                                if (botToken && targetChannel) {
-                                    try {
-                                        const client = new WebClient(botToken);
-                                        await client.chat.postMessage({
-                                            channel: targetChannel,
-                                            text: messageText,
-                                        });
-                                        updateData.notification_sent = true;
-                                    } catch (slackErr) {
-                                        fastify.log.error(slackErr, `Failed to dispatch Slack message for incident ${id}`);
+                        if (upperStatus === 'APPROVED') {
+                            const targetOrgId = existing.org_id || orgId;
+                            if (targetOrgId) {
+                                const org = await fastify.prisma.organization.findUnique({
+                                    where: { id: targetOrgId },
+                                });
+
+                                if (org) {
+                                    const webhookUrl = safeDecryptOrgSecret(
+                                        org.slack_webhook_url,
+                                        fastify.log,
+                                        'slack_webhook_url',
+                                        org.id
+                                    );
+                                    const botToken = safeDecryptOrgSecret(
+                                        org.slack_bot_token,
+                                        fastify.log,
+                                        'slack_bot_token',
+                                        org.id
+                                    );
+                                    const targetChannel =
+                                        org.slack_incidents_channel || org.slack_oncall_user_id;
+
+                                    const reportContent =
+                                        rca_summary ||
+                                        existing.rca_summary ||
+                                        'Incident marked resolved by operator.';
+                                    const messageText = `[VIGIL INCIDENT RCA REPORT DISPATCHED]\nIncident ID: ${id} | Status: RESOLVED\n\n${reportContent}`;
+
+                                    if (webhookUrl && webhookUrl.startsWith('https://hooks.slack.com/')) {
+                                        try {
+                                            const slackRes = await fetch(webhookUrl, {
+                                                method: 'POST',
+                                                headers: { 'Content-Type': 'application/json' },
+                                                body: JSON.stringify({ text: messageText }),
+                                            });
+                                            if (slackRes.ok) {
+                                                updateData.notification_sent = true;
+                                            } else {
+                                                fastify.log.warn(
+                                                    { incidentId: id, status: slackRes.status },
+                                                    'Slack webhook returned non-2xx status'
+                                                );
+                                            }
+                                        } catch (slackErr) {
+                                            fastify.log.error(
+                                                slackErr,
+                                                `Failed to dispatch Slack webhook for incident ${id}`
+                                            );
+                                        }
+                                    } else if (botToken && targetChannel) {
+                                        try {
+                                            const client = new WebClient(botToken);
+                                            const postRes = await client.chat.postMessage({
+                                                channel: targetChannel,
+                                                text: messageText,
+                                            });
+                                            if (postRes.ok) {
+                                                updateData.notification_sent = true;
+                                            } else {
+                                                fastify.log.warn(
+                                                    { incidentId: id, error: postRes.error },
+                                                    'Slack Web API postMessage returned ok=false'
+                                                );
+                                            }
+                                        } catch (slackErr) {
+                                            fastify.log.error(
+                                                slackErr,
+                                                `Failed to dispatch Slack message for incident ${id}`
+                                            );
+                                        }
+                                    } else {
+                                        fastify.log.warn(
+                                            { incidentId: id, orgId: org.id },
+                                            'Per-org Slack credentials not configured; skipping dispatch without marking notification_sent'
+                                        );
                                     }
                                 }
                             }
@@ -399,6 +537,8 @@ const incidentsRoutes: FastifyPluginAsync = async (fastify) => {
                         status: updated.status.toLowerCase(),
                         rca_summary: updated.rca_summary,
                         resolved_at: updated.resolved_at ? updated.resolved_at.toISOString() : null,
+                        mttr_seconds: updated.mttr_seconds ?? null,
+                        notification_sent: updated.notification_sent,
                     },
                 });
             } catch (err) {
