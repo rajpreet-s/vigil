@@ -20,6 +20,19 @@ enum IncidentStatus {
   DISMISSED
   PROCESSING
   FAILED
+  RESOLVED
+}
+
+enum JobType {
+  SETTLE_INCIDENT
+  ANALYZE_INCIDENT
+}
+
+enum JobStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
 }
 
 enum OrgRole {
@@ -29,36 +42,42 @@ enum OrgRole {
 }
 
 model Organization {
-  id         String               @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  name       String               @db.VarChar(255)
-  slug       String               @unique @db.VarChar(100)
-  api_key    String               @unique @db.VarChar(64)
-  invite_code String?             @unique @db.VarChar(64)
-  gemini_api_key    String?              @db.Text
-  gemini_model      String?              @default("gemini-3.8-flash") @db.VarChar(100)
-  slack_webhook_url String?              @db.Text
-  deploy_window_minutes Int?             @default(30)
-  github_webhook_secret String?          @db.VarChar(255)
-  created_at DateTime             @default(now()) @db.Timestamptz
-  updated_at DateTime             @updatedAt @db.Timestamptz
+  id                      String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name                    String   @db.VarChar(255)
+  slug                    String   @unique @db.VarChar(100)
+  api_key                 String   @unique @db.VarChar(64)
+  invite_code             String?  @unique @db.VarChar(64)
+  gemini_api_key          String?  @db.Text
+  gemini_model            String?  @default("gemini-3.8-flash") @db.VarChar(100)
+  prometheus_url          String?  @db.Text
+  slack_webhook_url       String?  @db.Text
+  slack_bot_token         String?  @db.Text
+  slack_oncall_user_id    String?  @db.VarChar(100)
+  slack_incidents_channel String?  @db.VarChar(100)
+  slack_signing_secret    String?  @db.Text
+  deploy_window_minutes   Int?     @default(30)
+  github_webhook_secret   String?  @db.Text
+  created_at              DateTime @default(now()) @db.Timestamptz
+  updated_at              DateTime @updatedAt @db.Timestamptz
 
-  members       OrganizationMember[]
-  services      Service[]
-  anomalies     Anomaly[]
-  incidents     Incident[]
-  topology      Topology[]
-  deploy_events DeployEvent[]
-  runbooks      Runbook[]
+  members        OrganizationMember[]
+  services       Service[]
+  anomalies      Anomaly[]
+  incidents      Incident[]
+  topology       Topology[]
+  deploy_events  DeployEvent[]
+  runbooks       Runbook[]
+  scheduled_jobs ScheduledJob[]
 
   @@map("organizations")
 }
 
 model OrganizationMember {
-  id        String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  org_id    String       @db.Uuid
-  user_id   String       @db.Uuid
-  role      OrgRole      @default(MEMBER)
-  joined_at DateTime     @default(now()) @db.Timestamptz
+  id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  org_id    String   @db.Uuid
+  user_id   String   @db.Uuid
+  role      OrgRole  @default(MEMBER)
+  joined_at DateTime @default(now()) @db.Timestamptz
 
   org  Organization @relation(fields: [org_id], references: [id], onDelete: Cascade)
   user User         @relation(fields: [user_id], references: [id], onDelete: Cascade)
@@ -68,35 +87,42 @@ model OrganizationMember {
 }
 
 model Service {
-  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  name         String        @unique @db.VarChar(255)
-  display_name String?       @db.VarChar(255)
-  created_at   DateTime      @default(now()) @db.Timestamptz // non-nullable
-  org_id       String?       @db.Uuid @map("org_id")
-  org          Organization? @relation(fields: [org_id], references: [id])
-  // Relations
+  id           String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  name         String       @db.VarChar(255)
+  display_name String?      @db.VarChar(255)
+  created_at   DateTime     @default(now()) @db.Timestamptz
+  org_id       String       @db.Uuid @map("org_id")
+  org          Organization @relation(fields: [org_id], references: [id], onDelete: Cascade)
   anomalies    Anomaly[]
 
+  @@unique([org_id, name])
+  @@index([org_id])
   @@map("services")
 }
 
 model Anomaly {
-  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  metric_name  String        @db.VarChar(255)
-  service_name String        @db.VarChar(255)
-  service      Service       @relation(fields: [service_name], references: [name])
-  severity     Severity      @default(WARNING)
-  detected_at  DateTime      @db.Timestamptz
-  raw_payload  Json
-  incident_id  String?       @db.Uuid
-  incident     Incident?     @relation(fields: [incident_id], references: [id])
-  processed    Boolean       @default(false)
-  org_id       String?       @db.Uuid @map("org_id")
-  org          Organization? @relation(fields: [org_id], references: [id])
+  id                   String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  metric_name          String       @db.VarChar(255)
+  service_name         String       @db.VarChar(255)
+  service_id           String?      @db.Uuid
+  service              Service?     @relation(fields: [service_id], references: [id], onDelete: SetNull)
+  severity             Severity     @default(WARNING)
+  detected_at          DateTime     @db.Timestamptz
+  raw_payload          Json
+  incident_id          String?      @db.Uuid
+  incident             Incident?    @relation(fields: [incident_id], references: [id])
+  processed            Boolean      @default(false)
+  alert_status         String       @default("firing") @db.VarChar(20)
+  resolved_at          DateTime?    @db.Timestamptz
+  flap_transitions     Int          @default(0)
+  last_state_change_at DateTime?    @db.Timestamptz
+  org_id               String       @db.Uuid @map("org_id")
+  org                  Organization @relation(fields: [org_id], references: [id], onDelete: Cascade)
 
-  @@unique([metric_name, service_name, detected_at])
+  @@unique([org_id, metric_name, service_name, detected_at])
   @@index([processed])
   @@index([org_id])
+  @@index([service_id])
   @@map("anomalies")
 }
 
@@ -106,32 +132,37 @@ model Incident {
   status             IncidentStatus @default(OPEN)
   org_id             String?        @db.Uuid @map("org_id")
   org                Organization?  @relation(fields: [org_id], references: [id])
-  
+
   // Affiliation
   services_affected  String[]       // Grows as anomalies arrive
-  
+
   // Core Diagnostics & Timeline
   root_cause_metric  Json?
   timeline           Json?
   causal_chain       Json?          // Array of CausalLink
   blast_radius       String[]
   ruled_out          Json?          // Array of RuledOutItem
-  
+  scoring_breakdown  Json?
+
   // LLM Report Data
   root_cause_service String?        @db.VarChar(255)
   rca_summary        String?        @db.Text
   fix_steps          Json?          // Array of steps generated by the LLM
   confidence         String?        // 'HIGH' | 'MEDIUM' | 'LOW'
-  
+
   // Orchestration & Notification
   llm_fallback       Boolean        @default(false)
   llm_unavailable    Boolean        @default(false)
   notification_sent  Boolean        @default(false)
 
-  // Timing
+  // Timing & Lifecycle
   started_at         DateTime       @default(now()) @db.Timestamptz
   updated_at         DateTime       @updatedAt @db.Timestamptz
   resolved_at        DateTime?      @db.Timestamptz
+  mttr_seconds       Int?
+  auto_resolved      Boolean        @default(false)
+  is_flapping        Boolean        @default(false)
+  flap_count         Int            @default(0)
 
   // Failure
   failure_reason     String?        @db.Text
@@ -141,6 +172,7 @@ model Incident {
 
   // Relations
   anomalies          Anomaly[]
+  scheduled_jobs     ScheduledJob[]
 
   @@index([org_id, started_at])
   @@map("incidents")
@@ -150,16 +182,16 @@ model Incident {
 // Each row is one directed edge: upstream_service → downstream_service.
 // The correlate_node reads this at runtime to determine causal direction.
 model Topology {
-  id                 String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  upstream_service   String        @db.VarChar(255) // e.g. "postgresql"
-  downstream_service String        @db.VarChar(255) // e.g. "api_service"
-  display_name       String?       @db.VarChar(255)
-  description        String?       // optional human note: "API reads DB on every request"
-  created_at         DateTime      @default(now()) @db.Timestamptz
-  org_id             String?       @db.Uuid @map("org_id")
-  org                Organization? @relation(fields: [org_id], references: [id])
+  id                 String       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  upstream_service   String       @db.VarChar(255) // e.g. "postgresql"
+  downstream_service String       @db.VarChar(255) // e.g. "api_service"
+  display_name       String?      @db.VarChar(255)
+  description        String?      // optional human note: "API reads DB on every request"
+  created_at         DateTime     @default(now()) @db.Timestamptz
+  org_id             String       @db.Uuid @map("org_id")
+  org                Organization @relation(fields: [org_id], references: [id], onDelete: Cascade)
 
-  @@unique([upstream_service, downstream_service])
+  @@unique([org_id, upstream_service, downstream_service])
   @@index([downstream_service]) // look up "what does api_service depend on?"
   @@index([org_id])
   @@map("topology")
@@ -184,23 +216,49 @@ model DeployEvent {
   @@map("deploy_events")
 }
 
-// Metadata mirror for runbooks stored in ChromaDB.
-// ChromaDB holds the vector embeddings; this table holds queryable metadata
-// for the React runbook management UI
+// Runbooks stored with pgvector embeddings and tsvector full-text search.
 model Runbook {
-  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  chroma_id    String        @unique @db.VarChar(255) // ChromaDB document ID
-  title        String        @db.VarChar(255)
-  service_name String?       @db.VarChar(255) // null = applies to all services
-  file_path    String?       // original Markdown file path, for re-ingestion
-  created_at   DateTime      @default(now()) @db.Timestamptz
-  updated_at   DateTime      @updatedAt @db.Timestamptz
-  org_id       String?       @db.Uuid @map("org_id")
-  org          Organization? @relation(fields: [org_id], references: [id])
+  id            String                       @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  external_id   String                       @db.VarChar(255)
+  title         String                       @db.VarChar(255)
+  service_name  String?                      @db.VarChar(255) // null = applies to all services
+  file_path     String?                      // original Markdown file path, for re-ingestion
+  content       String                       @default("") @db.Text
+  embedding     Unsupported("vector(768)")?
+  search_vector Unsupported("tsvector")?
+  created_at    DateTime                     @default(now()) @db.Timestamptz
+  updated_at    DateTime                     @updatedAt @db.Timestamptz
+  org_id        String                       @db.Uuid @map("org_id")
+  org           Organization                 @relation(fields: [org_id], references: [id], onDelete: Cascade)
 
+  @@unique([org_id, external_id])
   @@index([service_name])
   @@index([org_id])
   @@map("runbooks")
+}
+
+model ScheduledJob {
+  id           String        @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  job_type     JobType
+  status       JobStatus     @default(PENDING)
+  incident_id  String        @db.Uuid
+  org_id       String?       @db.Uuid
+  payload      Json?
+  scheduled_at DateTime      @db.Timestamptz
+  attempts     Int           @default(0)
+  max_attempts Int           @default(5)
+  last_error   String?       @db.Text
+  locked_at    DateTime?     @db.Timestamptz
+  locked_by    String?       @db.VarChar(128)
+  created_at   DateTime      @default(now()) @db.Timestamptz
+  updated_at   DateTime      @updatedAt @db.Timestamptz
+
+  incident Incident      @relation(fields: [incident_id], references: [id], onDelete: Cascade)
+  org      Organization? @relation(fields: [org_id], references: [id], onDelete: Cascade)
+
+  @@index([status, scheduled_at])
+  @@index([incident_id, job_type, status])
+  @@map("scheduled_jobs")
 }
 
 model User {

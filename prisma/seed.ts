@@ -5,6 +5,7 @@ import { fileURLToPath } from 'node:url';
 import pg from 'pg';
 import { PrismaPg } from '@prisma/adapter-pg';
 import { PrismaClient, IncidentStatus, Severity, OrgRole } from '@prisma/client';
+import { encryptSecret } from '../packages/shared/crypto.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -15,15 +16,23 @@ const pool = new pg.Pool({ connectionString });
 const adapter = new PrismaPg(pool);
 const prisma = new PrismaClient({ adapter } as any);
 
+function encryptIfPresent(value: string | null | undefined): string | null {
+    if (!value || value.trim() === '') {
+        return null;
+    }
+    return encryptSecret(value);
+}
+
 async function main() {
     console.log('🌱 Starting Vigil database seed...');
 
     const demoEmail = process.env.DEMO_USER_EMAIL || 'demo@vigil.internal';
     const demoName = process.env.DEMO_USER_NAME || 'Demo SRE (Local Dev)';
     const googleId = 'vigil-demo-account-id';
-    const geminiKey = process.env.GEMINI_API_KEY || null;
+    const geminiKey = encryptIfPresent(process.env.GEMINI_API_KEY);
     const geminiModel = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
-    const slackUrl = process.env.SLACK_WEBHOOK_URL || null;
+    const slackUrl = encryptIfPresent(process.env.SLACK_WEBHOOK_URL);
+    const githubSecret = encryptIfPresent(process.env.GITHUB_WEBHOOK_SECRET);
 
     // 1. Upsert Demo User
     const user = await prisma.user.upsert({
@@ -48,6 +57,7 @@ async function main() {
             gemini_api_key: geminiKey,
             gemini_model: geminiModel,
             slack_webhook_url: slackUrl,
+            ...(githubSecret !== null ? { github_webhook_secret: githubSecret } : {}),
         },
         create: {
             name: 'Demo Organization',
@@ -57,6 +67,7 @@ async function main() {
             gemini_api_key: geminiKey,
             gemini_model: geminiModel,
             slack_webhook_url: slackUrl,
+            github_webhook_secret: githubSecret,
         },
     });
     console.log(`🏢 Demo Organization ready: ${demoOrg.name} (${demoOrg.id})`);
@@ -121,35 +132,51 @@ async function main() {
         },
     ];
 
+    const serviceIdByName = new Map<string, string>();
+
     for (const edge of presetEdges) {
-        await prisma.service.upsert({
-            where: { name: edge.upstream },
-            update: { org_id: demoOrg.id },
+        const upSvc = await prisma.service.upsert({
+            where: {
+                org_id_name: {
+                    org_id: demoOrg.id,
+                    name: edge.upstream,
+                },
+            },
+            update: {},
             create: {
                 name: edge.upstream,
                 display_name: edge.upstream,
                 org_id: demoOrg.id,
             },
         });
-        await prisma.service.upsert({
-            where: { name: edge.downstream },
-            update: { org_id: demoOrg.id },
+        serviceIdByName.set(upSvc.name, upSvc.id);
+
+        const downSvc = await prisma.service.upsert({
+            where: {
+                org_id_name: {
+                    org_id: demoOrg.id,
+                    name: edge.downstream,
+                },
+            },
+            update: {},
             create: {
                 name: edge.downstream,
                 display_name: edge.downstream,
                 org_id: demoOrg.id,
             },
         });
+        serviceIdByName.set(downSvc.name, downSvc.id);
+
         await prisma.topology.upsert({
             where: {
-                upstream_service_downstream_service: {
+                org_id_upstream_service_downstream_service: {
+                    org_id: demoOrg.id,
                     upstream_service: edge.upstream,
                     downstream_service: edge.downstream,
                 },
             },
             update: {
                 description: edge.description,
-                org_id: demoOrg.id,
             },
             create: {
                 upstream_service: edge.upstream,
@@ -169,7 +196,7 @@ async function main() {
             const filePath = path.join(runbooksDir, file);
             const content = fs.readFileSync(filePath, 'utf-8');
             const nameWithoutExt = path.basename(file, '.md');
-            const chromaId = `runbook-${nameWithoutExt.replace(/_/g, '-')}`;
+            const externalId = `runbook-${nameWithoutExt.replace(/_/g, '-')}`;
 
             const titleMatch = content.match(/^#\s+(.+)$/m);
             let title = nameWithoutExt.replace(/_/g, ' ').toUpperCase();
@@ -184,18 +211,24 @@ async function main() {
             else if (file.includes('memory') || file.includes('disk')) serviceName = 'order-service';
 
             await prisma.runbook.upsert({
-                where: { chroma_id: chromaId },
+                where: {
+                    org_id_external_id: {
+                        org_id: demoOrg.id,
+                        external_id: externalId,
+                    },
+                },
                 update: {
                     title,
                     service_name: serviceName,
                     file_path: file,
-                    org_id: demoOrg.id,
+                    content,
                 },
                 create: {
-                    chroma_id: chromaId,
+                    external_id: externalId,
                     title,
                     service_name: serviceName,
                     file_path: file,
+                    content,
                     org_id: demoOrg.id,
                 },
             });
@@ -209,10 +242,14 @@ async function main() {
     const tenMinutesAgo = new Date(now.getTime() - 10 * 60 * 1000);
     const twelveMinutesAgo = new Date(now.getTime() - 12 * 60 * 1000);
 
+    const postgresServiceId = serviceIdByName.get('postgres-db') ?? null;
+    const paymentServiceId = serviceIdByName.get('payment-service') ?? null;
+
     // Create anomaly on postgres-db
     const anomaly1 = await prisma.anomaly.upsert({
         where: {
-            metric_name_service_name_detected_at: {
+            org_id_metric_name_service_name_detected_at: {
+                org_id: demoOrg.id,
                 metric_name: 'pg_stat_activity_connections_high',
                 service_name: 'postgres-db',
                 detected_at: twelveMinutesAgo,
@@ -221,11 +258,12 @@ async function main() {
         update: {
             processed: true,
             incident_id: demoIncidentId,
-            org_id: demoOrg.id,
+            service_id: postgresServiceId,
         },
         create: {
             metric_name: 'pg_stat_activity_connections_high',
             service_name: 'postgres-db',
+            service_id: postgresServiceId,
             severity: Severity.CRITICAL,
             detected_at: twelveMinutesAgo,
             raw_payload: {
@@ -242,7 +280,8 @@ async function main() {
     // Create anomaly on payment-service (cascade)
     const anomaly2 = await prisma.anomaly.upsert({
         where: {
-            metric_name_service_name_detected_at: {
+            org_id_metric_name_service_name_detected_at: {
+                org_id: demoOrg.id,
                 metric_name: 'High5xxRate',
                 service_name: 'payment-service',
                 detected_at: tenMinutesAgo,
@@ -251,11 +290,12 @@ async function main() {
         update: {
             processed: true,
             incident_id: demoIncidentId,
-            org_id: demoOrg.id,
+            service_id: paymentServiceId,
         },
         create: {
             metric_name: 'High5xxRate',
             service_name: 'payment-service',
+            service_id: paymentServiceId,
             severity: Severity.CRITICAL,
             detected_at: tenMinutesAgo,
             raw_payload: {

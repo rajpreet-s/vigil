@@ -1,47 +1,50 @@
-import type { FastifyPluginAsync } from 'fastify';
+import type { FastifyPluginAsync, FastifyRequest, FastifyInstance } from 'fastify';
 import crypto from 'node:crypto';
-import { WebClient } from '@slack/web-api';
 import { WebhookService } from '../services/webhookService.js';
 import { IncidentCoordinator } from '../services/incident-coordinator/IncidentCoordinator.js';
-import type { UserPayload } from '../plugins/auth.js';
+import { decryptSecret, encryptSecret, isEncryptedSecret, maskSecret } from '../lib/crypto.js';
 
-async function getAuthAndOrg(request: any, fastify: any) {
-    const token = request.cookies?.session_token;
-    let userId: string | null = null;
-    let orgId: string | null = null;
-    let orgRole: string | null = null;
-    let isOwner = false;
+function safeDecrypt(value: string | null | undefined): string | null {
+    if (!value || value.trim() === '') return null;
+    if (!isEncryptedSecret(value)) return value;
+    try {
+        return decryptSecret(value);
+    } catch {
+        return null;
+    }
+}
 
-    if (token) {
+function safeMask(value: string | null | undefined, visiblePrefixLen = 4): string | null {
+    if (!value || value.trim() === '') return null;
+    if (isEncryptedSecret(value)) {
         try {
-            const decoded = fastify.jwt.verify(token) as UserPayload;
-            userId = decoded.id;
-            orgId = decoded.org_id;
-            orgRole = decoded.org_role;
-            isOwner = orgRole === 'OWNER';
-        } catch (e) {
-            fastify.log.warn({ err: e }, 'Failed to verify session token in onboarding');
+            const decrypted = decryptSecret(value);
+            return maskSecret(decrypted, visiblePrefixLen);
+        } catch {
+            return maskSecret(value, visiblePrefixLen);
         }
     }
+    return maskSecret(value, visiblePrefixLen);
+}
 
-    let org = null;
-    if (orgId) {
-        org = await fastify.prisma.organization.findUnique({
-            where: { id: orgId },
-        });
+async function getAuthAndOrg(request: FastifyRequest, fastify: FastifyInstance) {
+    const userId = request.user?.id ?? null;
+    const orgId = request.user?.org_id ?? null;
+    const orgRole = request.user?.org_role ?? null;
+    const isOwner = orgRole === 'OWNER';
+
+    if (!orgId) {
+        return {
+            org: null,
+            userId,
+            orgRole,
+            isOwner,
+        };
     }
 
-    if (!org) {
-        // Fallback: pick the first organization in database
-        org = await fastify.prisma.organization.findFirst({
-            orderBy: { created_at: 'asc' },
-        });
-        if (!token) {
-            // Standalone dev/demo mode without auth cookie -> grant owner access
-            isOwner = true;
-            orgRole = 'OWNER';
-        }
-    }
+    const org = await fastify.prisma.organization.findUnique({
+        where: { id: orgId },
+    });
 
     return {
         org,
@@ -52,6 +55,8 @@ async function getAuthAndOrg(request: any, fastify: any) {
 }
 
 const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
+    fastify.addHook('preHandler', fastify.authenticate);
+
     // GET /api/onboarding/status - Check onboarding status & metrics
     fastify.get(
         '/onboarding/status',
@@ -65,97 +70,98 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
         async (request, reply) => {
             try {
                 const { org, orgRole, isOwner } = await getAuthAndOrg(request, fastify);
-
-                const topologyWhere = org?.id ? { OR: [{ org_id: org.id }, { org_id: null }] } : {};
-                const topologyCount = await fastify.prisma.topology.count({ where: topologyWhere });
-                const runbooksCount = await fastify.prisma.runbook.count();
-                const servicesCount = await fastify.prisma.service.count();
-                const anomalyCount = await fastify.prisma.anomaly.count();
-
-                const deployWhere = org?.id ? { OR: [{ org_id: org.id }, { org_id: null }] } : {};
-                const deployCount = await fastify.prisma.deployEvent.count({ where: deployWhere });
-                const deployWindowMinutes = org?.deploy_window_minutes ?? 30;
-                let githubSecret = org?.github_webhook_secret;
-                if (!githubSecret) {
-                    githubSecret = org?.api_key ? `whsec_${org.api_key.slice(0, 16)}` : 'development_secret';
+                if (!org) {
+                    return reply.status(404).send({ error: 'Organization not found' });
                 }
 
-                // Read Gemini & Slack settings from database (org-level), fallback to env
-                const geminiKey =
-                    org?.gemini_api_key || process.env.GEMINI_API_KEY || null;
-                const geminiModel =
-                    org?.gemini_model || process.env.GEMINI_MODEL || 'gemini-3.8-flash';
-                const webhookUrl = org?.slack_webhook_url || process.env.SLACK_WEBHOOK_URL || null;
+                const [topologyCount, runbooksCount, servicesCount, anomalyCount, deployCount] =
+                    await Promise.all([
+                        fastify.prisma.topology.count({ where: { org_id: org.id } }),
+                        fastify.prisma.runbook.count({ where: { org_id: org.id } }),
+                        fastify.prisma.service.count({ where: { org_id: org.id } }),
+                        fastify.prisma.anomaly.count({ where: { org_id: org.id } }),
+                        fastify.prisma.deployEvent.count({ where: { org_id: org.id } }),
+                    ]);
 
-                // Auto-repair demo org key if it was missing in database
-                if (org && !org.gemini_api_key && geminiKey) {
-                    await fastify.prisma.organization
-                        .update({
-                            where: { id: org.id },
-                            data: { gemini_api_key: geminiKey, gemini_model: geminiModel },
-                        })
-                        .catch(() => {});
-                }
+                const deployWindowMinutes = org.deploy_window_minutes ?? 30;
+                const geminiModel = org.gemini_model || 'gemini-3.8-flash';
 
-                const hasGemini = !!geminiKey && geminiKey.trim().length > 0;
-                const hasSlack = !!webhookUrl && webhookUrl.trim().length > 0;
+                const hasGemini = !!org.gemini_api_key && org.gemini_api_key.trim().length > 0;
+                const hasSlackWebhook =
+                    !!org.slack_webhook_url && org.slack_webhook_url.trim().length > 0;
+                const hasSlackBotToken =
+                    !!org.slack_bot_token && org.slack_bot_token.trim().length > 0;
+                const hasSlackSigningSecret =
+                    !!org.slack_signing_secret && org.slack_signing_secret.trim().length > 0;
+                const hasSlack = hasSlackWebhook || hasSlackBotToken;
+                const hasPrometheus =
+                    !!org.prometheus_url && org.prometheus_url.trim().length > 0;
                 const hasTopology = topologyCount > 0;
                 const hasRunbooks = runbooksCount > 0;
                 const hasWebhooks = anomalyCount > 0;
-                const hasGithub = deployCount > 0 || !!org?.github_webhook_secret;
+                const hasGithubSecret =
+                    !!org.github_webhook_secret && org.github_webhook_secret.trim().length > 0;
+                const hasGithub = deployCount > 0 || hasGithubSecret;
 
-                // Setup is considered complete if Gemini is configured (or verified) and Topology has at least 1 edge
+                // Setup is considered complete if Gemini is configured (or Slack) and Topology has at least 1 edge
                 const isComplete = (hasGemini || hasSlack) && hasTopology;
 
-                const maskedWebhook =
-                    hasSlack && webhookUrl
-                        ? webhookUrl.replace(
-                              /(https:\/\/hooks\.slack\.com\/services\/[^\/]+\/[^\/]+\/).+/,
-                              '$1********'
-                          )
-                        : null;
-
-                const orgApiKey = org?.api_key || null;
-                const webhookEndpoint = orgApiKey
-                    ? `/api/webhook/alertmanager?api_key=${orgApiKey}`
-                    : '/api/webhook/alertmanager';
-
-                const githubEndpoint = orgApiKey
-                    ? `/api/webhook/github?api_key=${orgApiKey}`
-                    : '/api/webhook/github';
+                const orgApiKey = org.api_key;
+                const webhookEndpoint = `/api/webhook/alertmanager?api_key=${orgApiKey}`;
+                const githubEndpoint = `/api/webhook/github?api_key=${orgApiKey}`;
 
                 return reply.send({
                     status: 'OK',
                     isComplete,
                     isOwner,
-                    orgRole: orgRole || (isOwner ? 'OWNER' : 'MEMBER'),
-                    orgId: org?.id || null,
-                    orgName: org?.name || null,
+                    orgRole: orgRole || 'MEMBER',
+                    orgId: org.id,
+                    orgName: org.name,
                     orgApiKey,
                     integrations: {
                         gemini: {
                             configured: hasGemini,
                             model: geminiModel,
-                            keyPreview: isOwner
-                                ? hasGemini
-                                    ? `${geminiKey!.slice(0, 8)}...`
-                                    : null
-                                : null,
-                            apiKey: isOwner ? geminiKey || '' : null,
+                            keyPreview: isOwner && hasGemini ? safeMask(org.gemini_api_key, 4) : null,
+                            apiKey: null,
                         },
                         slack: {
                             configured: hasSlack,
-                            webhookUrl: isOwner ? webhookUrl || null : maskedWebhook,
+                            webhookUrl: null,
+                            webhookUrlPreview:
+                                isOwner && hasSlackWebhook
+                                    ? safeMask(org.slack_webhook_url, 12)
+                                    : null,
+                            botTokenConfigured: hasSlackBotToken,
+                            botTokenPreview:
+                                isOwner && hasSlackBotToken
+                                    ? safeMask(org.slack_bot_token, 5)
+                                    : null,
+                            signingSecretConfigured: hasSlackSigningSecret,
+                            signingSecretPreview:
+                                isOwner && hasSlackSigningSecret
+                                    ? safeMask(org.slack_signing_secret, 4)
+                                    : null,
+                            oncallUserId: org.slack_oncall_user_id ?? null,
+                            incidentsChannel: org.slack_incidents_channel ?? null,
                         },
                         prometheus: {
-                            configured: hasWebhooks,
+                            configured: hasPrometheus || hasWebhooks,
+                            urlConfigured: hasPrometheus,
+                            urlPreview:
+                                isOwner && hasPrometheus ? safeMask(org.prometheus_url, 12) : null,
                             endpoint: webhookEndpoint,
                             anomalyCount,
                         },
                         github: {
                             configured: hasGithub,
                             endpoint: githubEndpoint,
-                            secret: githubSecret,
+                            secretConfigured: hasGithubSecret,
+                            secretPreview:
+                                isOwner && hasGithubSecret
+                                    ? safeMask(org.github_webhook_secret, 4)
+                                    : null,
+                            secret: null,
                             deployWindowMinutes,
                             deployCount,
                             targetBranch: process.env.DEPLOY_BRANCH || 'main',
@@ -165,20 +171,20 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                         services: { count: servicesCount },
                     },
                 });
-            } catch (err: any) {
+            } catch (err: unknown) {
                 fastify.log.error(err, 'Failed to get onboarding status');
                 return reply.status(500).send({ error: 'Failed to retrieve onboarding status' });
             }
         }
     );
 
-    // POST /api/onboarding/validate-gemini - Validates Google Gemini API Key and persists at org level
+    // POST /api/onboarding/validate-gemini - Validates Google Gemini API Key and persists encrypted at org level
     fastify.post(
         '/onboarding/validate-gemini',
         {
             schema: {
                 description:
-                    'Validates Google Gemini API key by making a live lightweight prompt call and persists to org.',
+                    'Validates Google Gemini API key by making a live lightweight prompt call and persists encrypted to org.',
                 tags: ['Onboarding'],
                 body: {
                     type: 'object',
@@ -191,6 +197,9 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
         },
         async (request, reply) => {
             const { org, isOwner } = await getAuthAndOrg(request, fastify);
+            if (!org) {
+                return reply.status(404).send({ success: false, error: 'Organization not found' });
+            }
 
             if (!isOwner) {
                 return reply.status(403).send({
@@ -199,13 +208,11 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                 });
             }
 
-            const body = (request.body as any) || {};
-            const key =
-                (body.apiKey && body.apiKey.trim()) ||
-                org?.gemini_api_key ||
-                process.env.GEMINI_API_KEY;
-            let model =
-                body.model || org?.gemini_model || process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+            const body = (request.body as { apiKey?: string; model?: string } | undefined) ?? {};
+            const providedKey = body.apiKey?.trim();
+            const key = providedKey || safeDecrypt(org.gemini_api_key);
+
+            let model = body.model || org.gemini_model || 'gemini-3.8-flash';
             if (model === 'gemini-2.5-flash' || model === 'gemini-2.5-pro') {
                 model = 'gemini-3.8-flash';
             }
@@ -245,11 +252,11 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                 }
 
                 if (!res.ok) {
-                    const errJson = await res.json().catch(() => ({}));
+                    const errJson = (await res.json().catch(() => ({}))) as {
+                        error?: { message?: string };
+                    };
                     const errMsg =
-                        (errJson as any)?.error?.message ||
-                        res.statusText ||
-                        'Invalid API key or model';
+                        errJson?.error?.message || res.statusText || 'Invalid API key or model';
                     return reply.status(400).send({
                         success: false,
                         error: `Gemini API validation failed: ${errMsg}`,
@@ -257,18 +264,15 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                     });
                 }
 
-                // Persist validated Gemini key & model to organization
-                if (org) {
-                    await fastify.prisma.organization.update({
-                        where: { id: org.id },
-                        data: {
-                            gemini_api_key: key,
-                            gemini_model: model,
-                        },
-                    });
-                }
-                process.env.GEMINI_API_KEY = key;
-                process.env.GEMINI_MODEL = model;
+                // Persist encrypted Gemini key & model to organization
+                const encryptedKey = encryptSecret(key);
+                await fastify.prisma.organization.update({
+                    where: { id: org.id },
+                    data: {
+                        gemini_api_key: encryptedKey,
+                        gemini_model: model,
+                    },
+                });
 
                 return reply.send({
                     success: true,
@@ -276,34 +280,204 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                     latencyMs,
                     message: `Verified Gemini AI Engine (${model}) in ${latencyMs}ms! Saved to organization settings.`,
                 });
-            } catch (err: any) {
+            } catch (err: unknown) {
                 fastify.log.error(err, 'Gemini validation request failed');
                 return reply.status(500).send({
                     success: false,
-                    error: err.message || 'Network error communicating with Google Gemini API.',
+                    error:
+                        err instanceof Error
+                            ? err.message
+                            : 'Network error communicating with Google Gemini API.',
                 });
             }
         }
     );
 
-    // POST /api/onboarding/test-slack - Test Slack Incoming Webhook and persist to org
+    // POST /api/onboarding/prometheus - Save per-org Prometheus URL (encrypted)
     fastify.post(
-        '/onboarding/test-slack',
+        '/onboarding/prometheus',
         {
             schema: {
-                description: 'Tests Slack Incoming Webhook and saves to organization.',
+                description: 'Saves the encrypted Prometheus query URL for the active organization.',
                 tags: ['Onboarding'],
                 body: {
                     type: 'object',
+                    required: ['prometheusUrl'],
                     properties: {
-                        webhookUrl: { type: 'string' },
-                        rca_summary: { type: 'string' },
+                        prometheusUrl: { type: 'string' },
                     },
                 },
             },
         },
         async (request, reply) => {
             const { org, isOwner } = await getAuthAndOrg(request, fastify);
+            if (!org) {
+                return reply.status(404).send({ success: false, error: 'Organization not found' });
+            }
+            if (!isOwner) {
+                return reply.status(403).send({
+                    success: false,
+                    error: 'Forbidden: Only organization owners can configure Prometheus URLs.',
+                });
+            }
+
+            const body = request.body as { prometheusUrl: string };
+            const rawUrl = body.prometheusUrl.trim();
+            if (!rawUrl) {
+                await fastify.prisma.organization.update({
+                    where: { id: org.id },
+                    data: { prometheus_url: null },
+                });
+                return reply.send({
+                    success: true,
+                    urlConfigured: false,
+                    urlPreview: null,
+                });
+            }
+
+            if (!/^https?:\/\/.+/i.test(rawUrl)) {
+                return reply.status(400).send({
+                    success: false,
+                    error: 'Provide a valid HTTP or HTTPS Prometheus URL.',
+                });
+            }
+
+            const encryptedUrl = encryptSecret(rawUrl);
+            await fastify.prisma.organization.update({
+                where: { id: org.id },
+                data: { prometheus_url: encryptedUrl },
+            });
+
+            return reply.send({
+                success: true,
+                urlConfigured: true,
+                urlPreview: maskSecret(rawUrl, 12),
+                message: 'Prometheus URL encrypted and saved to organization settings.',
+            });
+        }
+    );
+
+    // POST /api/onboarding/slack - Save per-org Slack credentials (webhook, bot token, signing secret, channels)
+    fastify.post(
+        '/onboarding/slack',
+        {
+            schema: {
+                description: 'Saves encrypted Slack integration credentials for the active organization.',
+                tags: ['Onboarding'],
+                body: {
+                    type: 'object',
+                    properties: {
+                        webhookUrl: { type: 'string' },
+                        slackBotToken: { type: 'string' },
+                        slackSigningSecret: { type: 'string' },
+                        slackOncallUserId: { type: 'string' },
+                        slackIncidentsChannel: { type: 'string' },
+                    },
+                },
+            },
+        },
+        async (request, reply) => {
+            const { org, isOwner } = await getAuthAndOrg(request, fastify);
+            if (!org) {
+                return reply.status(404).send({ success: false, error: 'Organization not found' });
+            }
+            if (!isOwner) {
+                return reply.status(403).send({
+                    success: false,
+                    error: 'Forbidden: Only organization owners can configure Slack settings.',
+                });
+            }
+
+            const body =
+                (request.body as {
+                    webhookUrl?: string;
+                    slackBotToken?: string;
+                    slackSigningSecret?: string;
+                    slackOncallUserId?: string;
+                    slackIncidentsChannel?: string;
+                }) ?? {};
+
+            const updateData: {
+                slack_webhook_url?: string | null;
+                slack_bot_token?: string | null;
+                slack_signing_secret?: string | null;
+                slack_oncall_user_id?: string | null;
+                slack_incidents_channel?: string | null;
+            } = {};
+
+            if (body.webhookUrl !== undefined) {
+                const trimmed = body.webhookUrl.trim();
+                if (trimmed && !trimmed.startsWith('https://hooks.slack.com/')) {
+                    return reply.status(400).send({
+                        success: false,
+                        error: 'Provide a valid Slack Incoming Webhook URL (starts with https://hooks.slack.com/).',
+                    });
+                }
+                updateData.slack_webhook_url = trimmed ? encryptSecret(trimmed) : null;
+            }
+
+            if (body.slackBotToken !== undefined) {
+                const trimmed = body.slackBotToken.trim();
+                updateData.slack_bot_token = trimmed ? encryptSecret(trimmed) : null;
+            }
+
+            if (body.slackSigningSecret !== undefined) {
+                const trimmed = body.slackSigningSecret.trim();
+                updateData.slack_signing_secret = trimmed ? encryptSecret(trimmed) : null;
+            }
+
+            if (body.slackOncallUserId !== undefined) {
+                const trimmed = body.slackOncallUserId.trim();
+                updateData.slack_oncall_user_id = trimmed || null;
+            }
+
+            if (body.slackIncidentsChannel !== undefined) {
+                const trimmed = body.slackIncidentsChannel.trim();
+                updateData.slack_incidents_channel = trimmed || null;
+            }
+
+            const updated = await fastify.prisma.organization.update({
+                where: { id: org.id },
+                data: updateData,
+            });
+
+            return reply.send({
+                success: true,
+                configured: !!(updated.slack_webhook_url || updated.slack_bot_token),
+                botTokenConfigured: !!updated.slack_bot_token,
+                signingSecretConfigured: !!updated.slack_signing_secret,
+                oncallUserId: updated.slack_oncall_user_id ?? null,
+                incidentsChannel: updated.slack_incidents_channel ?? null,
+                message: 'Slack settings saved and encrypted for organization.',
+            });
+        }
+    );
+
+    // POST /api/onboarding/test-slack - Test Slack Incoming Webhook and persist encrypted to org
+    fastify.post(
+        '/onboarding/test-slack',
+        {
+            schema: {
+                description: 'Tests Slack Incoming Webhook and saves encrypted to organization.',
+                tags: ['Onboarding'],
+                body: {
+                    type: 'object',
+                    properties: {
+                        webhookUrl: { type: 'string' },
+                        rca_summary: { type: 'string' },
+                        slackBotToken: { type: 'string' },
+                        slackSigningSecret: { type: 'string' },
+                        slackOncallUserId: { type: 'string' },
+                        slackIncidentsChannel: { type: 'string' },
+                    },
+                },
+            },
+        },
+        async (request, reply) => {
+            const { org, isOwner } = await getAuthAndOrg(request, fastify);
+            if (!org) {
+                return reply.status(404).send({ success: false, error: 'Organization not found' });
+            }
 
             if (!isOwner) {
                 return reply.status(403).send({
@@ -312,11 +486,18 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                 });
             }
 
-            const body = (request.body as any) || {};
-            const webhookUrl =
-                (body.webhookUrl && body.webhookUrl.trim()) ||
-                org?.slack_webhook_url ||
-                process.env.SLACK_WEBHOOK_URL;
+            const body =
+                (request.body as {
+                    webhookUrl?: string;
+                    rca_summary?: string;
+                    slackBotToken?: string;
+                    slackSigningSecret?: string;
+                    slackOncallUserId?: string;
+                    slackIncidentsChannel?: string;
+                }) ?? {};
+
+            const providedWebhook = body.webhookUrl?.trim();
+            const webhookUrl = providedWebhook || safeDecrypt(org.slack_webhook_url);
 
             if (!webhookUrl || !webhookUrl.startsWith('https://hooks.slack.com/')) {
                 return reply.status(400).send({
@@ -337,16 +518,37 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                 });
 
                 if (res.ok) {
-                    // Persist Slack webhook URL to organization in PostgreSQL
-                    if (org) {
-                        await fastify.prisma.organization.update({
-                            where: { id: org.id },
-                            data: {
-                                slack_webhook_url: webhookUrl,
-                            },
-                        });
+                    const updateData: {
+                        slack_webhook_url: string;
+                        slack_bot_token?: string | null;
+                        slack_signing_secret?: string | null;
+                        slack_oncall_user_id?: string | null;
+                        slack_incidents_channel?: string | null;
+                    } = {
+                        slack_webhook_url: encryptSecret(webhookUrl),
+                    };
+
+                    if (body.slackBotToken !== undefined) {
+                        const t = body.slackBotToken.trim();
+                        updateData.slack_bot_token = t ? encryptSecret(t) : null;
                     }
-                    process.env.SLACK_WEBHOOK_URL = webhookUrl;
+                    if (body.slackSigningSecret !== undefined) {
+                        const s = body.slackSigningSecret.trim();
+                        updateData.slack_signing_secret = s ? encryptSecret(s) : null;
+                    }
+                    if (body.slackOncallUserId !== undefined) {
+                        updateData.slack_oncall_user_id = body.slackOncallUserId.trim() || null;
+                    }
+                    if (body.slackIncidentsChannel !== undefined) {
+                        updateData.slack_incidents_channel =
+                            body.slackIncidentsChannel.trim() || null;
+                    }
+
+                    await fastify.prisma.organization.update({
+                        where: { id: org.id },
+                        data: updateData,
+                    });
+
                     return reply.send({
                         success: true,
                         message:
@@ -359,20 +561,32 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                         error: `Slack webhook returned HTTP ${res.status}: ${errText}`,
                     });
                 }
-            } catch (err: any) {
+            } catch (err: unknown) {
                 return reply.status(500).send({
                     success: false,
-                    error: err.message || 'Failed to send payload to Slack Incoming Webhook.',
+                    error:
+                        err instanceof Error
+                            ? err.message
+                            : 'Failed to send payload to Slack Incoming Webhook.',
                 });
             }
         }
     );
 
     // POST /api/onboarding/test-webhook & /api/onboarding/simulate-alert - Real anomaly ingestion
-    const handleSimulateAlert = async (request: any, reply: any) => {
+    const handleSimulateAlert = async (request: FastifyRequest, reply: any) => {
         try {
             const { org } = await getAuthAndOrg(request, fastify);
-            const body = request.body || {};
+            if (!org) {
+                return reply.status(404).send({ success: false, error: 'Organization not found' });
+            }
+
+            const body =
+                (request.body as {
+                    service?: string;
+                    alertname?: string;
+                    severity?: string;
+                }) ?? {};
             const serviceName = body.service || 'payment-service';
             const alertName = body.alertname || 'High5xxRate';
             const severity = body.severity || 'warning';
@@ -382,7 +596,7 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                 labels: {
                     alertname: alertName,
                     service: serviceName,
-                    severity: severity,
+                    severity,
                 },
                 annotations: {
                     summary: `Simulated Alertmanager anomaly for ${serviceName}: elevated error responses`,
@@ -392,9 +606,11 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
             };
 
             const webhookService = new WebhookService(fastify.prisma, request.log);
-            await webhookService.processAlert(sampleAlert, org?.id);
+            await webhookService.processAlert(sampleAlert, org.id);
 
-            const totalAnomalies = await fastify.prisma.anomaly.count();
+            const totalAnomalies = await fastify.prisma.anomaly.count({
+                where: { org_id: org.id },
+            });
 
             return reply.send({
                 success: true,
@@ -402,23 +618,25 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                 alert: sampleAlert,
                 totalAnomalies,
             });
-        } catch (err: any) {
+        } catch (err: unknown) {
             fastify.log.error(err, 'Failed to simulate alert');
-            return reply
-                .status(500)
-                .send({ success: false, error: err.message || 'Failed to simulate alert' });
+            return reply.status(500).send({
+                success: false,
+                error: err instanceof Error ? err.message : 'Failed to simulate alert',
+            });
         }
     };
 
     fastify.post('/onboarding/test-webhook', handleSimulateAlert);
     fastify.post('/onboarding/simulate-alert', handleSimulateAlert);
 
-    // POST /api/onboarding/github - Save GitHub deployment lookback window and secret
+    // POST /api/onboarding/github - Save GitHub deployment lookback window and encrypted secret
     fastify.post(
         '/onboarding/github',
         {
             schema: {
-                description: 'Configures GitHub webhook deploy lookback window and secret for the active org.',
+                description:
+                    'Configures GitHub webhook deploy lookback window and encrypted secret for the active org.',
                 tags: ['Onboarding'],
                 body: {
                     type: 'object',
@@ -431,35 +649,44 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
         },
         async (request, reply) => {
             const { org, isOwner } = await getAuthAndOrg(request, fastify);
+            if (!org) {
+                return reply.status(404).send({ success: false, error: 'Organization not found' });
+            }
             if (!isOwner) {
                 return reply.status(403).send({
                     success: false,
                     error: 'Forbidden: Only organization owners can configure GitHub settings.',
                 });
             }
-            if (!org) {
-                return reply.status(404).send({ success: false, error: 'Organization not found' });
-            }
 
-            const body = (request.body as any) || {};
+            const body =
+                (request.body as { deployWindowMinutes?: number; secret?: string }) ?? {};
             const deployWindowMinutes =
                 typeof body.deployWindowMinutes === 'number'
                     ? Math.max(5, Math.min(720, Math.round(body.deployWindowMinutes)))
                     : 30;
-            const secret = body.secret !== undefined ? String(body.secret).trim() : undefined;
+            const rawSecret = body.secret !== undefined ? String(body.secret).trim() : undefined;
 
             const updated = await fastify.prisma.organization.update({
                 where: { id: org.id },
                 data: {
                     deploy_window_minutes: deployWindowMinutes,
-                    ...(secret !== undefined ? { github_webhook_secret: secret || null } : {}),
+                    ...(rawSecret !== undefined
+                        ? {
+                              github_webhook_secret: rawSecret
+                                  ? encryptSecret(rawSecret)
+                                  : null,
+                          }
+                        : {}),
                 },
             });
 
             return reply.send({
                 success: true,
                 deployWindowMinutes: updated.deploy_window_minutes ?? 30,
-                secret: updated.github_webhook_secret,
+                secretConfigured: !!updated.github_webhook_secret,
+                secretPreview: safeMask(updated.github_webhook_secret, 4),
+                secret: null,
                 message: 'GitHub deployment configuration updated successfully.',
             });
         }
@@ -470,7 +697,8 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
         '/onboarding/simulate-deploy',
         {
             schema: {
-                description: 'Simulates a GitHub push deployment event for live testing in onboarding.',
+                description:
+                    'Simulates a GitHub push deployment event for live testing in onboarding.',
                 tags: ['Onboarding'],
                 body: {
                     type: 'object',
@@ -486,9 +714,22 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
         async (request, reply) => {
             try {
                 const { org } = await getAuthAndOrg(request, fastify);
-                const body = (request.body as any) || {};
+                if (!org) {
+                    return reply
+                        .status(404)
+                        .send({ success: false, error: 'Organization not found' });
+                }
+
+                const body =
+                    (request.body as {
+                        service?: string;
+                        prTitle?: string;
+                        author?: string;
+                        branch?: string;
+                    }) ?? {};
                 const serviceName = body.service || 'payment-service';
-                const prTitle = body.prTitle || 'fix: update connection pool timeout [test simulation]';
+                const prTitle =
+                    body.prTitle || 'fix: update connection pool timeout [test simulation]';
                 const author = body.author || 'vigil-deployer';
                 const branch = body.branch || 'main';
                 const commitSha = crypto.randomBytes(20).toString('hex');
@@ -507,15 +748,19 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                         commit_sha: commitSha,
                         files_changed: filesChanged,
                         deployed_at: deployedAt,
-                        org_id: org?.id || null,
+                        org_id: org.id,
                     },
                 });
 
                 // Notify coordinator
-                await IncidentCoordinator.onDeployArrived(deployEvent.id, fastify.prisma, request.log);
+                await IncidentCoordinator.onDeployArrived(
+                    deployEvent.id,
+                    fastify.prisma,
+                    request.log
+                );
 
                 const totalDeployments = await fastify.prisma.deployEvent.count({
-                    where: org?.id ? { OR: [{ org_id: org.id }, { org_id: null }] } : {},
+                    where: { org_id: org.id },
                 });
 
                 return reply.send({
@@ -524,9 +769,12 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                     deployEvent,
                     totalDeployments,
                 });
-            } catch (err: any) {
+            } catch (err: unknown) {
                 fastify.log.error(err, 'Failed to simulate deployment');
-                return reply.status(500).send({ success: false, error: err.message });
+                return reply.status(500).send({
+                    success: false,
+                    error: err instanceof Error ? err.message : 'Failed to simulate deployment',
+                });
             }
         }
     );
@@ -536,17 +784,19 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
         '/onboarding/topology',
         {
             schema: {
-                description: 'Fetches all configured topology edges from PostgreSQL.',
+                description: 'Fetches all configured topology edges from PostgreSQL for active org.',
                 tags: ['Onboarding'],
             },
         },
         async (request, reply) => {
             try {
                 const { org } = await getAuthAndOrg(request, fastify);
-                const whereClause = org?.id ? { OR: [{ org_id: org.id }, { org_id: null }] } : {};
+                if (!org) {
+                    return reply.status(404).send({ success: false, error: 'Organization not found' });
+                }
 
                 const edges = await fastify.prisma.topology.findMany({
-                    where: whereClause,
+                    where: { org_id: org.id },
                     orderBy: { created_at: 'desc' },
                 });
 
@@ -558,9 +808,12 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                 }));
 
                 return reply.send({ success: true, count: formatted.length, edges: formatted });
-            } catch (err: any) {
+            } catch (err: unknown) {
                 fastify.log.error(err, 'Failed to fetch topology');
-                return reply.status(500).send({ success: false, error: err.message });
+                return reply.status(500).send({
+                    success: false,
+                    error: err instanceof Error ? err.message : 'Failed to fetch topology',
+                });
             }
         }
     );
@@ -595,6 +848,9 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
         async (request, reply) => {
             try {
                 const { org, isOwner } = await getAuthAndOrg(request, fastify);
+                if (!org) {
+                    return reply.status(404).send({ success: false, error: 'Organization not found' });
+                }
 
                 if (!isOwner) {
                     return reply.status(403).send({
@@ -607,30 +863,40 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                     edges: Array<{ upstream: string; downstream: string; description?: string }>;
                 };
 
-                const created = [];
                 for (const edge of edges) {
                     await fastify.prisma.service.upsert({
-                        where: { name: edge.upstream },
+                        where: {
+                            org_id_name: {
+                                org_id: org.id,
+                                name: edge.upstream,
+                            },
+                        },
                         create: {
                             name: edge.upstream,
                             display_name: edge.upstream,
-                            org_id: org?.id || null,
+                            org_id: org.id,
                         },
                         update: {},
                     });
                     await fastify.prisma.service.upsert({
-                        where: { name: edge.downstream },
+                        where: {
+                            org_id_name: {
+                                org_id: org.id,
+                                name: edge.downstream,
+                            },
+                        },
                         create: {
                             name: edge.downstream,
                             display_name: edge.downstream,
-                            org_id: org?.id || null,
+                            org_id: org.id,
                         },
                         update: {},
                     });
 
-                    const topo = await fastify.prisma.topology.upsert({
+                    await fastify.prisma.topology.upsert({
                         where: {
-                            upstream_service_downstream_service: {
+                            org_id_upstream_service_downstream_service: {
+                                org_id: org.id,
                                 upstream_service: edge.upstream,
                                 downstream_service: edge.downstream,
                             },
@@ -639,20 +905,16 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                             upstream_service: edge.upstream,
                             downstream_service: edge.downstream,
                             description: edge.description || 'Configured via Onboarding Wizard',
-                            org_id: org?.id || null,
+                            org_id: org.id,
                         },
                         update: {
                             description: edge.description || 'Configured via Onboarding Wizard',
-                            org_id: org?.id || null,
                         },
                     });
-                    created.push(topo);
                 }
 
-                // Fetch full updated list from DB
-                const whereClause = org?.id ? { OR: [{ org_id: org.id }, { org_id: null }] } : {};
                 const allEdges = await fastify.prisma.topology.findMany({
-                    where: whereClause,
+                    where: { org_id: org.id },
                     orderBy: { created_at: 'desc' },
                 });
 
@@ -664,9 +926,12 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                 }));
 
                 return reply.send({ success: true, count: formatted.length, edges: formatted });
-            } catch (err: any) {
+            } catch (err: unknown) {
                 fastify.log.error(err, 'Failed to save topology');
-                return reply.status(500).send({ success: false, error: err.message });
+                return reply.status(500).send({
+                    success: false,
+                    error: err instanceof Error ? err.message : 'Failed to save topology',
+                });
             }
         }
     );
@@ -676,7 +941,7 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
         '/onboarding/topology',
         {
             schema: {
-                description: 'Deletes a service dependency edge from PostgreSQL.',
+                description: 'Deletes a service dependency edge from PostgreSQL for active org.',
                 tags: ['Onboarding'],
                 body: {
                     type: 'object',
@@ -691,6 +956,9 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
         async (request, reply) => {
             try {
                 const { org, isOwner } = await getAuthAndOrg(request, fastify);
+                if (!org) {
+                    return reply.status(404).send({ success: false, error: 'Organization not found' });
+                }
 
                 if (!isOwner) {
                     return reply.status(403).send({
@@ -706,14 +974,14 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
 
                 await fastify.prisma.topology.deleteMany({
                     where: {
+                        org_id: org.id,
                         upstream_service: upstream,
                         downstream_service: downstream,
                     },
                 });
 
-                const whereClause = org?.id ? { OR: [{ org_id: org.id }, { org_id: null }] } : {};
                 const allEdges = await fastify.prisma.topology.findMany({
-                    where: whereClause,
+                    where: { org_id: org.id },
                     orderBy: { created_at: 'desc' },
                 });
 
@@ -725,9 +993,12 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                 }));
 
                 return reply.send({ success: true, count: formatted.length, edges: formatted });
-            } catch (err: any) {
+            } catch (err: unknown) {
                 fastify.log.error(err, 'Failed to delete topology edge');
-                return reply.status(500).send({ success: false, error: err.message });
+                return reply.status(500).send({
+                    success: false,
+                    error: err instanceof Error ? err.message : 'Failed to delete topology edge',
+                });
             }
         }
     );
@@ -753,6 +1024,9 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
         async (request, reply) => {
             try {
                 const { org, isOwner } = await getAuthAndOrg(request, fastify);
+                if (!org) {
+                    return reply.status(404).send({ success: false, error: 'Organization not found' });
+                }
 
                 if (!isOwner) {
                     return reply.status(403).send({
@@ -767,22 +1041,26 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                     content: string;
                 };
 
-                const chromaId = `rb_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
+                const externalId = `rb_${Date.now()}_${crypto.randomBytes(4).toString('hex')}`;
 
                 const runbook = await fastify.prisma.runbook.create({
                     data: {
-                        chroma_id: chromaId,
+                        external_id: externalId,
                         title,
                         service_name: service_name || null,
                         file_path: `onboarding_${title.toLowerCase().replace(/[^a-z0-9]/g, '_')}.md`,
-                        org_id: org?.id || null,
+                        content,
+                        org_id: org.id,
                     },
                 });
 
                 return reply.send({ success: true, runbook });
-            } catch (err: any) {
+            } catch (err: unknown) {
                 fastify.log.error(err, 'Failed to add runbook');
-                return reply.status(500).send({ success: false, error: err.message });
+                return reply.status(500).send({
+                    success: false,
+                    error: err instanceof Error ? err.message : 'Failed to add runbook',
+                });
             }
         }
     );
@@ -805,6 +1083,9 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
         async (request, reply) => {
             try {
                 const { org, isOwner } = await getAuthAndOrg(request, fastify);
+                if (!org) {
+                    return reply.status(404).send({ success: false, error: 'Organization not found' });
+                }
 
                 if (!isOwner) {
                     return reply.status(403).send({
@@ -858,27 +1139,38 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
 
                 for (const edge of presetEdges) {
                     await fastify.prisma.service.upsert({
-                        where: { name: edge.upstream },
+                        where: {
+                            org_id_name: {
+                                org_id: org.id,
+                                name: edge.upstream,
+                            },
+                        },
                         create: {
                             name: edge.upstream,
                             display_name: edge.upstream,
-                            org_id: org?.id || null,
+                            org_id: org.id,
                         },
                         update: {},
                     });
                     await fastify.prisma.service.upsert({
-                        where: { name: edge.downstream },
+                        where: {
+                            org_id_name: {
+                                org_id: org.id,
+                                name: edge.downstream,
+                            },
+                        },
                         create: {
                             name: edge.downstream,
                             display_name: edge.downstream,
-                            org_id: org?.id || null,
+                            org_id: org.id,
                         },
                         update: {},
                     });
 
                     await fastify.prisma.topology.upsert({
                         where: {
-                            upstream_service_downstream_service: {
+                            org_id_upstream_service_downstream_service: {
+                                org_id: org.id,
                                 upstream_service: edge.upstream,
                                 downstream_service: edge.downstream,
                             },
@@ -887,18 +1179,16 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                             upstream_service: edge.upstream,
                             downstream_service: edge.downstream,
                             description: edge.description,
-                            org_id: org?.id || null,
+                            org_id: org.id,
                         },
                         update: {
                             description: edge.description,
-                            org_id: org?.id || null,
                         },
                     });
                 }
 
-                const whereClause = org?.id ? { OR: [{ org_id: org.id }, { org_id: null }] } : {};
                 const allEdges = await fastify.prisma.topology.findMany({
-                    where: whereClause,
+                    where: { org_id: org.id },
                     orderBy: { created_at: 'desc' },
                 });
 
@@ -910,9 +1200,12 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                 }));
 
                 return reply.send({ success: true, count: formatted.length, edges: formatted });
-            } catch (err: any) {
+            } catch (err: unknown) {
                 fastify.log.error(err, 'Failed to apply preset topology');
-                return reply.status(500).send({ success: false, error: err.message });
+                return reply.status(500).send({
+                    success: false,
+                    error: err instanceof Error ? err.message : 'Failed to apply preset topology',
+                });
             }
         }
     );
@@ -926,7 +1219,7 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
                 tags: ['Onboarding'],
             },
         },
-        async (request, reply) => {
+        async (_request, reply) => {
             return reply.send({
                 success: true,
                 message: 'Onboarding completed successfully!',
@@ -945,22 +1238,22 @@ const onboardingRoutes: FastifyPluginAsync = async (fastify) => {
             },
         },
         async (request, reply) => {
-            const { org } = await getAuthAndOrg(request, fastify);
-            const targetOrg =
-                org ||
-                (await fastify.prisma.organization.findFirst({
-                    where: { slug: 'vigil-demo' },
-                }));
-            if (targetOrg) {
-                const defaultKey = process.env.GEMINI_API_KEY || null;
-                await fastify.prisma.organization.update({
-                    where: { id: targetOrg.id },
-                    data: {
-                        gemini_api_key: defaultKey,
-                        gemini_model: targetOrg.gemini_model || 'gemini-3.8-flash',
-                    },
+            const { org, isOwner } = await getAuthAndOrg(request, fastify);
+            if (!org) {
+                return reply.status(404).send({ success: false, error: 'Organization not found' });
+            }
+            if (!isOwner) {
+                return reply.status(403).send({
+                    success: false,
+                    error: 'Forbidden: Only organization owners can reset demo settings.',
                 });
             }
+            await fastify.prisma.organization.update({
+                where: { id: org.id },
+                data: {
+                    gemini_model: org.gemini_model || 'gemini-3.8-flash',
+                },
+            });
             return reply.send({
                 success: true,
                 message: 'Demo setup restored successfully.',

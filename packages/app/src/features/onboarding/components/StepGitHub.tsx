@@ -45,6 +45,7 @@ export const StepGitHub: React.FC<StepGitHubProps> = ({
   const [isCustomWindow, setIsCustomWindow] = useState<boolean>(false);
   const [customMinutesInput, setCustomMinutesInput] = useState<string>('30');
   const [secret, setSecret] = useState<string>('');
+  const [secretConfigured, setSecretConfigured] = useState<boolean>(false);
   const [targetBranch, setTargetBranch] = useState<string>('main');
 
   const [simulationResult, setSimulationResult] = useState<{
@@ -72,18 +73,15 @@ export const StepGitHub: React.FC<StepGitHubProps> = ({
       if (gh.secret) {
         setSecret(gh.secret);
       }
+      setSecretConfigured(Boolean(gh.secretConfigured || gh.secret));
       if (typeof gh.deployCount === 'number') {
         setDeployCount(gh.deployCount);
       }
       if (gh.targetBranch) {
         setTargetBranch(gh.targetBranch);
       }
-    } else {
-      if (apiKey && !secret) {
-        setSecret(`whsec_${apiKey.slice(0, 16)}`);
-      }
     }
-  }, [status, apiKey]);
+  }, [status]);
 
   const handleCopyUrl = () => {
     navigator.clipboard.writeText(webhookEndpoint);
@@ -92,7 +90,8 @@ export const StepGitHub: React.FC<StepGitHubProps> = ({
   };
 
   const handleCopySecret = () => {
-    navigator.clipboard.writeText(secret || 'development_secret');
+    if (!secret) return;
+    navigator.clipboard.writeText(secret);
     setCopiedSecret(true);
     setTimeout(() => setCopiedSecret(false), 2000);
   };
@@ -116,16 +115,22 @@ export const StepGitHub: React.FC<StepGitHubProps> = ({
     if (!isOwner) return;
     setIsSaving(true);
     try {
+      const payload: { deployWindowMinutes: number; secret?: string } = {
+        deployWindowMinutes,
+      };
+      if (secret.trim()) {
+        payload.secret = secret.trim();
+      }
       const res = await fetch('/api/onboarding/github', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          deployWindowMinutes,
-          secret: secret.trim(),
-        }),
+        body: JSON.stringify(payload),
       });
       const data = await res.json();
       if (res.ok && data.success) {
+        if (data.secretConfigured) {
+          setSecretConfigured(true);
+        }
         showToast('GitHub deployment settings saved!', 'success');
       } else {
         showToast(data.error || 'Failed to save settings', 'error');
@@ -291,13 +296,18 @@ export const StepGitHub: React.FC<StepGitHubProps> = ({
                 value={secret}
                 onChange={(e) => isOwner && setSecret(e.target.value)}
                 readOnly={!isOwner}
-                placeholder="whsec_..."
+                placeholder={
+                  secretConfigured
+                    ? 'Configured (enter a new secret to rotate)'
+                    : 'Enter GitHub webhook secret (e.g. whsec_...)'
+                }
                 className="w-full min-w-0 bg-transparent text-xs font-mono text-on-surface focus:outline-none select-all truncate"
               />
               <button
                 type="button"
                 onClick={handleCopySecret}
-                className="p-1.5 rounded-md hover:bg-surface-container text-secondary hover:text-on-surface transition-colors flex-shrink-0"
+                disabled={!secret}
+                className="p-1.5 rounded-md hover:bg-surface-container text-secondary hover:text-on-surface transition-colors flex-shrink-0 disabled:opacity-40 disabled:cursor-not-allowed"
                 title="Copy webhook secret"
               >
                 {copiedSecret ? (
@@ -494,7 +504,7 @@ export const StepGitHub: React.FC<StepGitHubProps> = ({
               <li>
                 In <strong>Secret</strong>, paste your secret key:{' '}
                 <code className="text-primary font-mono text-[11px] px-1 bg-surface-container-highest rounded">
-                  {secret || 'development_secret'}
+                  {secret || '<your configured webhook secret>'}
                 </code>
               </li>
               <li>

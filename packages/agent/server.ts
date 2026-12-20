@@ -3,7 +3,9 @@ import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
 import { logger } from "../shared/index.js";
+import { decryptSecret } from "../shared/crypto.js";
 import { initAgent, runIncidentAnalysis, graph } from "./graph.js";
+import { prisma } from "./prisma.js";
 import { verifySlackSignature } from "./slack/client.js";
 import { Command } from "@langchain/langgraph";
 
@@ -16,6 +18,8 @@ dotenv.config({ path: path.resolve(__dirname, "../../.env") });
 const PORT = process.env.AGENT_PORT ? parseInt(process.env.AGENT_PORT, 10) : 3001;
 const HOST = process.env.HOST ?? "0.0.0.0";
 
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 const serverLogger = logger.child({ context: "agent-server" });
 
 // ─── HTTP server ──────────────────────────────────────────────────────────────
@@ -25,7 +29,7 @@ const serverLogger = logger.child({ context: "agent-server" });
 //   POST /analyze/:incidentId     →  202 Accepted  (graph runs async)
 //   POST /slack/interactions      →  200 OK (ACK) + async graph resume
 
-const server = http.createServer((req, res) => {
+export const server = http.createServer((req, res) => {
     const url = req.url ?? "";
     const method = req.method ?? "";
 
@@ -63,13 +67,8 @@ const server = http.createServer((req, res) => {
     }
 
     // ── POST /slack/interactions ──────────────────────────────────────────────
-    // Slack sends a URL-encoded POST body with a `payload` field (JSON string)
-    // whenever a user clicks a Block Kit action button.
-    //
-    // Critical constraint: Slack expects an HTTP 200 within 3 seconds.
-    // We ACK immediately, then resume the graph asynchronously.
     if (method === "POST" && url === "/slack/interactions") {
-        handleSlackInteraction(req, res);
+        void handleSlackInteraction(req, res);
         return;
     }
 
@@ -84,25 +83,23 @@ const server = http.createServer((req, res) => {
 // clicks an Approve or Dismiss button in the on-call DM sent by human_review_node.
 //
 // Flow:
-//   1. Buffer raw body  — HMAC must be computed on the exact raw bytes BEFORE
-//                         any URL-decoding or JSON parsing.
-//   2. Replay guard     — reject if X-Slack-Request-Timestamp is > 5 min old.
-//   3. Verify signature — HMAC-SHA256 comparison via verifySlackSignature().
-//   4. ACK Slack        — 200 empty response MUST be sent within 3 seconds.
-//                         We do this before resuming the graph.
-//   5. Parse payload    — URL-decode body → extract `payload` → JSON.parse.
-//   6. Extract decision — action.value ('approved'|'dismissed'),
-//                         incidentId from action_id ('approve:<uuid>' / 'dismiss:<uuid>').
-//   7. Resume graph     — fire-and-forget graph.invoke() injects humanDecision
-//                         into state, restarting human_review_node at Phase 2.
+//   1. Buffer raw body       — HMAC must be computed on the exact raw bytes BEFORE
+//                              any URL-decoding or JSON parsing.
+//   2. Check headers         — require X-Slack-Request-Timestamp & X-Slack-Signature.
+//   3. Parse payload & UUID  — extract incidentId + decision, validate strict UUID
+//                              before querying Postgres (403 on malformed/non-UUID).
+//   4. Fetch org secret      — load incident + org, decrypt org.slack_signing_secret
+//                              via packages/shared/crypto.ts (403 if missing/invalid).
+//   5. Verify signature      — HMAC-SHA256 comparison via verifySlackSignature()
+//                              against the organization's decrypted signing secret.
+//   6. ACK Slack             — 200 empty response MUST be sent within 3 seconds.
+//   7. Resume graph          — fire-and-forget graph.invoke() injects humanDecision.
 
-async function handleSlackInteraction(
+export async function handleSlackInteraction(
     req: http.IncomingMessage,
     res: http.ServerResponse
 ): Promise<void> {
     // ── 1. Buffer raw body ────────────────────────────────────────────────────
-    // We MUST read the full body before doing anything else.
-    // Any transformation (url-decode, JSON parse) would invalidate the HMAC.
     const rawBody = await new Promise<string>((resolve, reject) => {
         const chunks: Buffer[] = [];
         req.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -110,13 +107,13 @@ async function handleSlackInteraction(
         req.on("error", reject);
     });
 
-    // ── 2 & 3. Replay guard + signature verification ──────────────────────────
+    // ── 2. Check Slack signature headers ──────────────────────────────────────
     const timestamp = req.headers["x-slack-request-timestamp"];
     const signature = req.headers["x-slack-signature"];
 
     if (typeof timestamp !== "string" || typeof signature !== "string") {
         serverLogger.warn(
-            { timestamp, signature, headers: req.headers },
+            { timestamp, signature },
             "/slack/interactions: missing Slack signature headers"
         );
         res.writeHead(403, { "Content-Type": "application/json" });
@@ -124,35 +121,7 @@ async function handleSlackInteraction(
         return;
     }
 
-    let isValid: boolean;
-    try {
-        isValid = verifySlackSignature(rawBody, timestamp, signature);
-    } catch (err) {
-        // verifySlackSignature throws if SLACK_SIGNING_SECRET is missing —
-        // that is a server misconfiguration, log as error.
-        serverLogger.error({ err }, "/slack/interactions: signature verification threw");
-        res.writeHead(500, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Internal server error" }));
-        return;
-    }
-
-    if (!isValid) {
-        serverLogger.warn(
-            { timestamp, signature, signingSecretConfigured: !!process.env.SLACK_SIGNING_SECRET },
-            "/slack/interactions: invalid or replayed signature — rejected"
-        );
-        res.writeHead(403, { "Content-Type": "application/json" });
-        res.end(JSON.stringify({ error: "Invalid signature" }));
-        return;
-    }
-
-    // ── 4. ACK Slack immediately ──────────────────────────────────────────────
-    // Slack requires a 200 within 3 seconds. We send it before any async work.
-    res.writeHead(200, { "Content-Type": "application/json" });
-    res.end(JSON.stringify({}));
-
-    // ── 5. Parse payload ──────────────────────────────────────────────────────
-    // Slack sends: body = "payload=<url-encoded-json>"
+    // ── 3. Parse payload and validate incidentId UUID ─────────────────────────
     let payload: Record<string, unknown>;
     try {
         const urlParams = new URLSearchParams(rawBody);
@@ -162,38 +131,92 @@ async function handleSlackInteraction(
         }
         payload = JSON.parse(payloadStr) as Record<string, unknown>;
     } catch (err) {
-        serverLogger.error({ err }, "/slack/interactions: failed to parse Slack payload");
+        serverLogger.warn({ err }, "/slack/interactions: failed to parse Slack payload");
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Invalid Slack interaction payload" }));
         return;
     }
 
-    // ── 6. Extract decision + incidentId from action_id ───────────────────────
-    // action_id convention: 'approve:<incidentId>' or 'dismiss:<incidentId>'
     const actions = payload.actions as Array<Record<string, string>> | undefined;
     const action = actions?.[0];
-
     if (!action) {
-        serverLogger.warn({ payload }, "/slack/interactions: no actions in payload");
+        serverLogger.warn("/slack/interactions: no actions in payload");
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Invalid Slack interaction action" }));
         return;
     }
 
     const actionId: string = action.action_id ?? "";
     const actionValue: string = action.value ?? "";
 
-    // Validate action value is one of the expected decisions
     if (actionValue !== "approved" && actionValue !== "dismissed") {
         serverLogger.warn({ actionId, actionValue }, "/slack/interactions: unexpected action value");
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Invalid Slack action value" }));
         return;
     }
 
-    // Extract incidentId from action_id: "approve:<uuid>" or "dismiss:<uuid>"
     const incidentIdMatch = actionId.match(/^(?:approve|dismiss):(.+)$/);
-    if (!incidentIdMatch) {
-        serverLogger.warn({ actionId }, "/slack/interactions: could not extract incidentId from action_id");
+    const incidentId = incidentIdMatch?.[1] ?? "";
+    if (!UUID_REGEX.test(incidentId)) {
+        serverLogger.warn({ actionId }, "/slack/interactions: invalid incidentId UUID format");
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Invalid incident identifier" }));
         return;
     }
-    const incidentId = incidentIdMatch[1];
-    const humanDecision = actionValue as "approved" | "dismissed";
 
+    // ── 4. Look up incident + organization signing secret ─────────────────────
+    let decryptedSigningSecret: string;
+    try {
+        const incident = await prisma.incident.findUnique({
+            where: { id: incidentId },
+            include: { org: true },
+        });
+
+        if (!incident?.org?.slack_signing_secret) {
+            serverLogger.warn(
+                { incidentId, hasIncident: !!incident, hasOrg: !!incident?.org },
+                "/slack/interactions: missing incident, org, or org Slack signing secret"
+            );
+            res.writeHead(403, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ error: "Forbidden: Slack signing secret is not configured for organization" }));
+            return;
+        }
+
+        decryptedSigningSecret = decryptSecret(incident.org.slack_signing_secret);
+    } catch (err) {
+        serverLogger.warn(
+            { incidentId, err: err instanceof Error ? err.message : String(err) },
+            "/slack/interactions: failed to resolve/decrypt org signing secret"
+        );
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Forbidden: Unable to verify organization Slack signature" }));
+        return;
+    }
+
+    // ── 5. Verify Slack signature per org ─────────────────────────────────────
+    let isValid: boolean;
+    try {
+        isValid = verifySlackSignature(rawBody, timestamp, signature, decryptedSigningSecret);
+    } catch {
+        isValid = false;
+    }
+
+    if (!isValid) {
+        serverLogger.warn(
+            { incidentId, timestamp },
+            "/slack/interactions: invalid or replayed signature — rejected"
+        );
+        res.writeHead(403, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ error: "Invalid signature" }));
+        return;
+    }
+
+    // ── 6. ACK Slack immediately ──────────────────────────────────────────────
+    res.writeHead(200, { "Content-Type": "application/json" });
+    res.end(JSON.stringify({}));
+
+    const humanDecision = actionValue as "approved" | "dismissed";
     serverLogger.info({ incidentId, humanDecision }, "/slack/interactions: resuming graph with decision");
 
     // ── 6.5 Update Slack message to hide actions ──────────────────────────────
@@ -208,7 +231,6 @@ async function handleSlackInteraction(
             ? `✅ *Approved*${userMention}`
             : `✗ *Dismissed*${userMention}`;
 
-        // Replace the actions block with the status text block
         const updatedBlocks = originalMessage.blocks
             .filter((block: any) => block.type !== "actions")
             .concat({
@@ -238,8 +260,6 @@ async function handleSlackInteraction(
     }
 
     // ── 7. Resume graph — fire and forget ────────────────────────────────────
-    // graph.invoke() with the Command class resumes execution from the paused interrupt()
-    // call inside human_review_node, while updating the humanDecision state.
     graph
         .invoke(
             new Command({
@@ -262,10 +282,8 @@ async function handleSlackInteraction(
 // ─── Boot sequence ────────────────────────────────────────────────────────────
 
 async function start() {
-    // 1. Initialise agent (parse topology, sync DB) before accepting requests.
     await initAgent();
 
-    // 2. Start HTTP server.
     await new Promise<void>((resolve, reject) => {
         server.listen(PORT, HOST, resolve);
         server.once("error", reject);
@@ -291,10 +309,12 @@ async function shutdown(signal: string) {
     });
 }
 
-process.on("SIGINT", () => shutdown("SIGINT"));
-process.on("SIGTERM", () => shutdown("SIGTERM"));
+if (!process.env.VITEST) {
+    process.on("SIGINT", () => shutdown("SIGINT"));
+    process.on("SIGTERM", () => shutdown("SIGTERM"));
 
-start().catch((err) => {
-    serverLogger.error(err instanceof Error ? err : new Error(String(err)));
-    process.exit(1);
-});
+    start().catch((err) => {
+        serverLogger.error(err instanceof Error ? err : new Error(String(err)));
+        process.exit(1);
+    });
+}

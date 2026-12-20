@@ -16,16 +16,21 @@ interface InvokeOptions {
 /**
  * Invokes Gemini LLM with exponential backoff and fallback models
  * (gemini-3.8-flash -> gemini-3.5-flash -> gemini-3.1-flash-lite) to handle transient 503 errors.
+ * Requires a per-organization apiKey — never falls back to global process.env.GEMINI_API_KEY.
  */
 export async function invokeLlmWithRetryAndFallback(
     messages: BaseMessage[],
     options: InvokeOptions = {}
 ): Promise<AIMessage> {
+    const activeApiKey = options.apiKey?.trim();
+    if (!activeApiKey) {
+        throw new Error('Missing per-org Gemini API key');
+    }
+
     const isEval = process.env.AGENT_EVAL === 'true';
     const preferredModel = options.model || (isEval ? 'gemini-3.1-flash-lite' : 'gemini-3.8-flash');
     const standardCandidates = ['gemini-3.8-flash', 'gemini-3.5-flash', 'gemini-3.1-flash-lite'];
     const models = [preferredModel, ...standardCandidates.filter((m) => m !== preferredModel)];
-    const activeApiKey = options.apiKey || process.env.GEMINI_API_KEY;
 
     const { temperature = 0, tools, responseMimeType } = options;
     let lastError: any = null;
