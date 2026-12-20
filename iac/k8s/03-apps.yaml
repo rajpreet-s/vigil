@@ -33,33 +33,11 @@ spec:
                             secretKeyRef:
                                 name: vigil-secrets
                                 key: DATABASE_URL
-                      - name: CHROMA_URL
-                        value: 'http://chroma.vigil.svc.cluster.local:8000'
-                      - name: GEMINI_API_KEY
+                      - name: VIGIL_ENCRYPTION_KEY
                         valueFrom:
                             secretKeyRef:
                                 name: vigil-secrets
-                                key: GEMINI_API_KEY
-                      - name: SLACK_BOT_TOKEN
-                        valueFrom:
-                            secretKeyRef:
-                                name: vigil-secrets
-                                key: SLACK_BOT_TOKEN
-                      - name: SLACK_SIGNING_SECRET
-                        valueFrom:
-                            secretKeyRef:
-                                name: vigil-secrets
-                                key: SLACK_SIGNING_SECRET
-                      - name: SLACK_ONCALL_USER_ID
-                        valueFrom:
-                            secretKeyRef:
-                                name: vigil-secrets
-                                key: SLACK_ONCALL_USER_ID
-                      - name: SLACK_INCIDENTS_CHANNEL
-                        valueFrom:
-                            secretKeyRef:
-                                name: vigil-secrets
-                                key: SLACK_INCIDENTS_CHANNEL
+                                key: VIGIL_ENCRYPTION_KEY
                   ports:
                       - containerPort: 3001
 ---
@@ -123,6 +101,11 @@ spec:
                             secretKeyRef:
                                 name: vigil-secrets
                                 key: JWT_SECRET
+                      - name: VIGIL_ENCRYPTION_KEY
+                        valueFrom:
+                            secretKeyRef:
+                                name: vigil-secrets
+                                key: VIGIL_ENCRYPTION_KEY
                       - name: GOOGLE_CLIENT_ID
                         valueFrom:
                             secretKeyRef:

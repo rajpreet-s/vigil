@@ -1,7 +1,35 @@
 import crypto from 'node:crypto';
-import type { FastifyInstance, FastifyPluginAsync } from 'fastify';
+import fs from 'node:fs';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import type { FastifyPluginAsync } from 'fastify';
 import { OAuth2Client } from 'google-auth-library';
 import type { UserPayload } from '../plugins/auth.js';
+import { encryptSecret } from '../lib/crypto.js';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+function encryptIfPresent(value: string | null | undefined): string | null {
+    if (!value || value.trim() === '') {
+        return null;
+    }
+    return encryptSecret(value.trim());
+}
+
+function loadRunbookContent(fileName: string, fallbackTitle: string): string {
+    const candidates = [
+        path.resolve(process.cwd(), 'user-files/runbooks', fileName),
+        path.resolve(__dirname, '../../../user-files/runbooks', fileName),
+        path.resolve(__dirname, '../../../../user-files/runbooks', fileName),
+    ];
+    for (const candidate of candidates) {
+        if (fs.existsSync(candidate)) {
+            return fs.readFileSync(candidate, 'utf-8');
+        }
+    }
+    return `# ${fallbackTitle}`;
+}
 
 const authRoutes: FastifyPluginAsync = async (fastify) => {
     const clientId = process.env.GOOGLE_CLIENT_ID;
@@ -345,8 +373,13 @@ const authRoutes: FastifyPluginAsync = async (fastify) => {
                 },
             });
 
-            const defaultGeminiKey = process.env.GEMINI_API_KEY || null;
+            const defaultGeminiKey = encryptIfPresent(process.env.GEMINI_API_KEY);
             const defaultGeminiModel = process.env.GEMINI_MODEL || 'gemini-3.8-flash';
+            const defaultSlackWebhook = encryptIfPresent(process.env.SLACK_WEBHOOK_URL);
+            const defaultSlackBotToken = encryptIfPresent(process.env.SLACK_BOT_TOKEN);
+            const defaultSlackSigningSecret = encryptIfPresent(process.env.SLACK_SIGNING_SECRET);
+            const defaultPrometheusUrl = encryptIfPresent(process.env.PROMETHEUS_QUERY_URL);
+            const defaultGithubSecret = encryptIfPresent(process.env.GITHUB_WEBHOOK_SECRET);
 
             // 2. Identify or provision the dedicated Demo Organization (isolated from all other accounts)
             let demoOrg = await fastify.prisma.organization.findUnique({
@@ -362,10 +395,16 @@ const authRoutes: FastifyPluginAsync = async (fastify) => {
                         invite_code: `vigil_inv_demo_${crypto.randomBytes(6).toString('hex')}`,
                         gemini_api_key: defaultGeminiKey,
                         gemini_model: defaultGeminiModel,
-                        slack_webhook_url: process.env.SLACK_WEBHOOK_URL || null,
+                        slack_webhook_url: defaultSlackWebhook,
+                        slack_bot_token: defaultSlackBotToken,
+                        slack_signing_secret: defaultSlackSigningSecret,
+                        slack_oncall_user_id: process.env.SLACK_ONCALL_USER_ID || null,
+                        slack_incidents_channel: process.env.SLACK_INCIDENTS_CHANNEL || null,
+                        prometheus_url: defaultPrometheusUrl,
+                        github_webhook_secret: defaultGithubSecret,
                     },
                 });
-            } else if (!demoOrg.gemini_api_key) {
+            } else if (!demoOrg.gemini_api_key && defaultGeminiKey) {
                 demoOrg = await fastify.prisma.organization.update({
                     where: { id: demoOrg.id },
                     data: {
@@ -451,26 +490,37 @@ const authRoutes: FastifyPluginAsync = async (fastify) => {
 
                 for (const edge of presetEdges) {
                     await fastify.prisma.service.upsert({
-                        where: { name: edge.upstream },
+                        where: {
+                            org_id_name: {
+                                org_id: demoOrg.id,
+                                name: edge.upstream,
+                            },
+                        },
                         create: {
                             name: edge.upstream,
                             display_name: edge.upstream,
                             org_id: demoOrg.id,
                         },
-                        update: { org_id: demoOrg.id },
+                        update: {},
                     });
                     await fastify.prisma.service.upsert({
-                        where: { name: edge.downstream },
+                        where: {
+                            org_id_name: {
+                                org_id: demoOrg.id,
+                                name: edge.downstream,
+                            },
+                        },
                         create: {
                             name: edge.downstream,
                             display_name: edge.downstream,
                             org_id: demoOrg.id,
                         },
-                        update: { org_id: demoOrg.id },
+                        update: {},
                     });
                     await fastify.prisma.topology.upsert({
                         where: {
-                            upstream_service_downstream_service: {
+                            org_id_upstream_service_downstream_service: {
+                                org_id: demoOrg.id,
                                 upstream_service: edge.upstream,
                                 downstream_service: edge.downstream,
                             },
@@ -482,7 +532,7 @@ const authRoutes: FastifyPluginAsync = async (fastify) => {
                             org_id: demoOrg.id,
                         },
                         update: {
-                            org_id: demoOrg.id,
+                            description: edge.description,
                         },
                     });
                 }
@@ -490,55 +540,55 @@ const authRoutes: FastifyPluginAsync = async (fastify) => {
 
             // 6. Ensure standard runbooks exist for Demo Org if empty
             const runbookCount = await fastify.prisma.runbook.count({
-                where: { OR: [{ org_id: demoOrg.id }, { org_id: null }] },
+                where: { org_id: demoOrg.id },
             });
 
             if (runbookCount === 0) {
                 const defaultRunbooks = [
                     {
-                        chroma_id: 'runbook-db-connection-pool-exhaustion',
+                        external_id: 'runbook-db-connection-pool-exhaustion',
                         title: 'PostgreSQL Connection Pool Exhaustion Mitigation',
                         service_name: 'postgres-db',
                         file_path: 'db_connection_pool_exhaustion.md',
                     },
                     {
-                        chroma_id: 'runbook-redis-outage',
+                        external_id: 'runbook-redis-outage',
                         title: 'Redis Cluster Replication Failure & Outage Protocol',
                         service_name: 'redis-cache',
                         file_path: 'redis_outage.md',
                     },
                     {
-                        chroma_id: 'runbook-traffic-spike',
+                        external_id: 'runbook-traffic-spike',
                         title: 'Traffic Spike & Inbound Throttling Mitigation',
                         service_name: 'api-gateway',
                         file_path: 'traffic_spike.md',
                     },
                     {
-                        chroma_id: 'runbook-memory-pressure',
+                        external_id: 'runbook-memory-pressure',
                         title: 'Container Memory Pressure & Heap Saturation Protocol',
                         service_name: 'order-service',
                         file_path: 'memory-pressure.md',
                     },
                     {
-                        chroma_id: 'runbook-cpu-spike',
+                        external_id: 'runbook-cpu-spike',
                         title: 'CPU Saturation & Thread Starvation Protocol',
                         service_name: 'api-gateway',
                         file_path: 'cpu-spike.md',
                     },
                     {
-                        chroma_id: 'runbook-disk-space-warning',
+                        external_id: 'runbook-disk-space-warning',
                         title: 'Disk Space Saturation Emergency Mitigation',
                         service_name: 'order-service',
                         file_path: 'disk_space_warning.md',
                     },
                     {
-                        chroma_id: 'runbook-ssl-certificate-expiry',
+                        external_id: 'runbook-ssl-certificate-expiry',
                         title: 'TLS/SSL Certificate Expiration & Renewal Protocol',
                         service_name: 'api-gateway',
                         file_path: 'ssl_certificate_expiry.md',
                     },
                     {
-                        chroma_id: 'runbook-backup-failure',
+                        external_id: 'runbook-backup-failure',
                         title: 'Database Automated Snapshot & Backup Failure Recovery',
                         service_name: 'postgres-db',
                         file_path: 'backup_failure.md',
@@ -546,10 +596,28 @@ const authRoutes: FastifyPluginAsync = async (fastify) => {
                 ];
 
                 for (const rb of defaultRunbooks) {
+                    const content = loadRunbookContent(rb.file_path, rb.title);
                     await fastify.prisma.runbook.upsert({
-                        where: { chroma_id: rb.chroma_id },
-                        create: { ...rb, org_id: demoOrg.id },
-                        update: { org_id: demoOrg.id },
+                        where: {
+                            org_id_external_id: {
+                                org_id: demoOrg.id,
+                                external_id: rb.external_id,
+                            },
+                        },
+                        create: {
+                            external_id: rb.external_id,
+                            title: rb.title,
+                            service_name: rb.service_name,
+                            file_path: rb.file_path,
+                            content,
+                            org_id: demoOrg.id,
+                        },
+                        update: {
+                            title: rb.title,
+                            service_name: rb.service_name,
+                            file_path: rb.file_path,
+                            content,
+                        },
                     });
                 }
             }

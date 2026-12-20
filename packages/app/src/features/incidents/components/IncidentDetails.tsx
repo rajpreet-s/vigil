@@ -13,12 +13,25 @@ import {
     Terminal,
     Copy,
     Check,
+    Layers,
+    Clock,
+    Repeat,
 } from 'lucide-react';
 import { useApp } from '../../../context/AppContext';
 import { Badge } from '../../../components/ui/Badge';
 import { CausalTimeline } from './CausalTimeline';
 import { SlackPublisher } from './SlackPublisher';
 import { parseRcaSummary, type RunbookStep } from '../utils/formatIncident';
+
+function formatMttr(seconds: number): string {
+    if (seconds < 60) return `${seconds}s`;
+    const mins = Math.floor(seconds / 60);
+    const secs = seconds % 60;
+    if (mins < 60) return secs > 0 ? `${mins}m ${secs}s` : `${mins}m`;
+    const hrs = Math.floor(mins / 60);
+    const remMins = mins % 60;
+    return remMins > 0 ? `${hrs}h ${remMins}m` : `${hrs}h`;
+}
 
 interface IncidentDetailsProps {
     isTraceCollapsed?: boolean;
@@ -377,6 +390,26 @@ export const IncidentDetails: React.FC<IncidentDetailsProps> = ({
                                       : 'DISMISSED'}
                             </Badge>
 
+                            {selectedIncident.auto_resolved && (
+                                <span className="inline-flex items-center gap-1 text-[10px] font-mono px-2 py-0.5 rounded-md bg-emerald-500/10 text-emerald-600 dark:text-emerald-400 border border-emerald-500/20 font-bold uppercase tracking-wider">
+                                    AUTO-RESOLVED
+                                </span>
+                            )}
+
+                            {selectedIncident.mttr_seconds != null && (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md bg-sky-500/10 text-sky-600 dark:text-sky-400 border border-sky-500/20 font-bold uppercase tracking-wider">
+                                    <Clock className="w-3 h-3" />
+                                    MTTR {formatMttr(selectedIncident.mttr_seconds)}
+                                </span>
+                            )}
+
+                            {selectedIncident.is_flapping && (
+                                <span className="inline-flex items-center gap-1 text-[11px] font-mono px-2 py-0.5 rounded-md bg-amber-500/15 text-amber-600 dark:text-amber-400 border border-amber-500/30 font-bold uppercase tracking-wider">
+                                    <Repeat className="w-3 h-3" />
+                                    FLAPPING ({selectedIncident.flap_count || 3}×)
+                                </span>
+                            )}
+
                             <span className="text-[11px] font-mono px-2 py-0.5 rounded-md bg-red-500/10 text-red-600 dark:text-red-400 border border-red-500/20 font-bold uppercase tracking-wider">
                                 SEV-1 CRITICAL
                             </span>
@@ -575,7 +608,7 @@ export const IncidentDetails: React.FC<IncidentDetailsProps> = ({
                                 </span>
                                 <div className="flex items-center gap-1.5 max-w-full overflow-hidden">
                                     <code className="text-[11px] font-mono font-bold text-amber-600 dark:text-amber-400 bg-amber-500/10 px-2 py-1 rounded-md border border-amber-500/20 break-all block max-w-full">
-                                        pg_stat_activity_connections_high
+                                        {selectedIncident.root_cause_metric?.metric || 'pg_stat_activity_connections_high'}
                                     </code>
                                 </div>
                             </div>
@@ -620,6 +653,98 @@ export const IncidentDetails: React.FC<IncidentDetailsProps> = ({
                             </div>
                         </div>
                     </div>
+
+                    {/* Topological 4-Factor Root-Cause Scoring Breakdown */}
+                    {selectedIncident.scoring_breakdown &&
+                        selectedIncident.scoring_breakdown.candidates.length > 0 && (
+                            <div className="p-4 sm:p-5 rounded-xl bg-surface-low border border-surface-container-high/70 space-y-3">
+                                <div className="flex items-center justify-between gap-2 flex-wrap border-b border-surface-container-high/50 pb-2.5">
+                                    <span className="text-primary font-bold flex items-center gap-2 text-xs font-mono uppercase tracking-wider">
+                                        <Layers className="w-4 h-4" />
+                                        Topological Root-Cause Scoring Breakdown
+                                    </span>
+                                    <span className="text-[10px] font-mono px-2 py-0.5 rounded-md bg-primary/10 text-primary border border-primary/20 font-semibold">
+                                        {selectedIncident.scoring_breakdown.algorithm} · Selected:{' '}
+                                        {selectedIncident.scoring_breakdown.selected_service ?? 'N/A'}
+                                    </span>
+                                </div>
+
+                                <div className="overflow-x-auto">
+                                    <table className="w-full text-left border-collapse font-mono text-[11px]">
+                                        <thead>
+                                            <tr className="text-[10px] text-secondary uppercase border-b border-surface-container-high/60">
+                                                <th className="py-1.5 pr-3">Service / Metric</th>
+                                                <th className="py-1.5 px-2 text-right">
+                                                    Depth (/{selectedIncident.scoring_breakdown.weights.topological_depth})
+                                                </th>
+                                                <th className="py-1.5 px-2 text-right">
+                                                    for: (/{selectedIncident.scoring_breakdown.weights.for_duration})
+                                                </th>
+                                                <th className="py-1.5 px-2 text-right">
+                                                    Severity (/{selectedIncident.scoring_breakdown.weights.severity})
+                                                </th>
+                                                <th className="py-1.5 px-2 text-right">
+                                                    Deploy (/{selectedIncident.scoring_breakdown.weights.deploy_proximity})
+                                                </th>
+                                                <th className="py-1.5 pl-2 text-right">Total</th>
+                                            </tr>
+                                        </thead>
+                                        <tbody className="divide-y divide-surface-container-high/40">
+                                            {selectedIncident.scoring_breakdown.candidates.map((cand) => {
+                                                const isWinner =
+                                                    cand.service_name ===
+                                                    selectedIncident.scoring_breakdown?.selected_service;
+                                                return (
+                                                    <tr
+                                                        key={cand.anomaly_id}
+                                                        className={
+                                                            isWinner
+                                                                ? 'bg-primary/5 text-on-surface font-semibold'
+                                                                : 'text-secondary'
+                                                        }
+                                                    >
+                                                        <td className="py-2 pr-3">
+                                                            <div className="flex items-center gap-1.5">
+                                                                <span
+                                                                    className={`w-1.5 h-1.5 rounded-full ${
+                                                                        isWinner ? 'bg-primary' : 'bg-secondary/40'
+                                                                    }`}
+                                                                />
+                                                                <span className="text-on-surface">
+                                                                    {cand.service_name}
+                                                                </span>
+                                                                <span className="text-[10px] text-secondary">
+                                                                    ({cand.metric_name}
+                                                                    {cand.for_duration_seconds > 0
+                                                                        ? ` · for:${cand.for_duration_seconds}s`
+                                                                        : ''}
+                                                                    )
+                                                                </span>
+                                                            </div>
+                                                        </td>
+                                                        <td className="py-2 px-2 text-right">
+                                                            {cand.topological_depth_score}
+                                                        </td>
+                                                        <td className="py-2 px-2 text-right">
+                                                            {cand.for_duration_score}
+                                                        </td>
+                                                        <td className="py-2 px-2 text-right">
+                                                            {cand.severity_score}
+                                                        </td>
+                                                        <td className="py-2 px-2 text-right">
+                                                            {cand.deploy_proximity_score}
+                                                        </td>
+                                                        <td className="py-2 pl-2 text-right font-bold text-primary">
+                                                            {cand.total_score}
+                                                        </td>
+                                                    </tr>
+                                                );
+                                            })}
+                                        </tbody>
+                                    </table>
+                                </div>
+                            </div>
+                        )}
 
                     {/* Q4 — Interactive Remediation Runbook Checklist */}
                     <div className="p-4 sm:p-5 rounded-xl bg-surface-low border border-surface-container-high/70 space-y-3.5">

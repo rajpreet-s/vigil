@@ -16,15 +16,12 @@ const startupLogger = logger.child({ context: "startup" });
  *
  * 1. Parses and validates topology YAML → builds in-memory TopologyGraph.
  *    Throws (and crashes the agent) if the YAML is invalid or has cycles.
- *    This is intentional: an agent with broken topology data is worse than
- *    one that refuses to start.
  *
- * 2. Upserts all parsed edges into the Prisma `topology` table.
- *    This keeps the DB in sync with the YAML for the audit UI.
- *    Uses the @@unique([upstream_service, downstream_service]) constraint
- *    to make upserts idempotent — safe to re-run on every restart.
+ * 2. Upserts all parsed edges into the Prisma `topology` table scoped to the
+ *    configured system/demo organization (SYSTEM_ORG_SLUG or 'vigil-demo'),
+ *    using composite [org_id, name] and [org_id, upstream_service, downstream_service] keys.
  *
- * @returns The validated TopologyGraph for injection into correlate_node.
+ * @returns The validated TopologyGraph.
  */
 export async function initTopology(): Promise<TopologyGraph> {
     const topologyPath = path.resolve(process.cwd(), "user-files", "topology", "topology.yaml");
@@ -52,49 +49,76 @@ export async function initTopology(): Promise<TopologyGraph> {
     for (const node of graph.services.values()) {
         for (const edge of node.dependsOn) {
             const upstreamId = edge.serviceId;
-            // depends_on means: node CALLS upstreamId
-            // edge direction: upstreamId (upstream) → node.id (downstream)
             edges.push({
                 upstream_service: upstreamId,
                 downstream_service: node.id,
-                description: edge.description ?? `Dependency: ${node.displayName} expects ${upstreamId} to be healthy.`,
+                description:
+                    edge.description ??
+                    `Dependency: ${node.displayName} expects ${upstreamId} to be healthy.`,
                 display_name: node.displayName,
             });
         }
     }
 
-    // ── Step 3: Upsert into Prisma topology table ─────────────────────────────
+    // ── Step 3: Upsert into Prisma topology table scoped to system/demo org ──
+    const systemOrgSlug = process.env.SYSTEM_ORG_SLUG?.trim() || "vigil-demo";
     const pool = new Pool({ connectionString: process.env.DATABASE_URL });
     const adapter = new PrismaPg(pool);
     const prisma = new PrismaClient({ adapter } as any);
-    try {
-        // First upsert all services
-        for (const node of graph.services.values()) {
-            await prisma.service.upsert({
-                where: { name: node.id },
-                update: { display_name: node.displayName },
-                create: { name: node.id, display_name: node.displayName },
-            });
-        }
 
-        // Then upsert all topology edges
-        for (const edge of edges) {
-            await prisma.topology.upsert({
-                where: {
-                    upstream_service_downstream_service: {
-                        upstream_service: edge.upstream_service,
-                        downstream_service: edge.downstream_service,
+    try {
+        const systemOrg = await prisma.organization.findUnique({
+            where: { slug: systemOrgSlug },
+        });
+
+        if (!systemOrg) {
+            startupLogger.warn(
+                { slug: systemOrgSlug },
+                "System organization not found — skipping YAML topology DB sync"
+            );
+        } else {
+            // First upsert all services for the system org
+            for (const node of graph.services.values()) {
+                await prisma.service.upsert({
+                    where: {
+                        org_id_name: {
+                            org_id: systemOrg.id,
+                            name: node.id,
+                        },
                     },
-                },
-                update: {
-                    description: edge.description,
-                    display_name: edge.display_name,
-                },
-                create: edge,
-            });
+                    update: { display_name: node.displayName },
+                    create: {
+                        name: node.id,
+                        display_name: node.displayName,
+                        org_id: systemOrg.id,
+                    },
+                });
+            }
+
+            // Then upsert all topology edges for the system org
+            for (const edge of edges) {
+                await prisma.topology.upsert({
+                    where: {
+                        org_id_upstream_service_downstream_service: {
+                            org_id: systemOrg.id,
+                            upstream_service: edge.upstream_service,
+                            downstream_service: edge.downstream_service,
+                        },
+                    },
+                    update: {
+                        description: edge.description,
+                        display_name: edge.display_name,
+                    },
+                    create: {
+                        ...edge,
+                        org_id: systemOrg.id,
+                    },
+                });
+            }
         }
     } finally {
         await prisma.$disconnect();
+        await pool.end();
     }
 
     // ── Step 4: Log summary ───────────────────────────────────────────────────

@@ -39,7 +39,7 @@ Without tiers, you'd either always run the expensive investigate path (slow, was
 
 **Decision:** `rca_node` is a single LLM call with a structured prompt. It does not call tools, does not loop, does not make routing decisions.
 
-**Why:** Agentic reasoning on undifferentiated alert noise produces confident-sounding hallucinations. The LLM doesn't know your service topology, your deploy cadence, or which metric spike preceded which. Deterministic code does. So: the `correlate_node` builds the causal timeline. The `correlate_node` picks the root cause candidate. The `correlate_node` calculates confidence. The deploy correlation runs against a fixed 30-minute window in TypeScript. The runbook retrieval happens in ChromaDB before the LLM is called. By the time `rca_node` runs, it has a structured evidence package and its only job is to write four coherent answers from it.
+**Why:** Agentic reasoning on undifferentiated alert noise produces confident-sounding hallucinations. The LLM doesn't know your service topology, your deploy cadence, or which metric spike preceded which. Deterministic code does. So: the `correlate_node` builds the causal timeline. The `correlate_node` picks the root cause candidate. The `correlate_node` calculates confidence. The deploy correlation runs against a fixed 30-minute window in TypeScript. The runbook retrieval happens via org-scoped `pgvector` + `tsvector` hybrid search before the LLM is called. By the time `rca_node` runs, it has a structured evidence package and its only job is to write four coherent answers from it.
 
 The `investigate_node` is the exception — it does use a tool-calling loop. But it runs only on `LOW` confidence paths where there genuinely isn't enough structured evidence yet, and its job is to gather that evidence (Prometheus metric queries), not to reason about the incident. The LLM still gets the investigation findings as structured text, not as raw tool outputs.
 
@@ -67,13 +67,18 @@ Redis would be faster but adds an infrastructure dependency for no real benefit 
 
 ---
 
-## 6. ChromaDB for runbook vectors over pgvector
+## 6. PostgreSQL `pgvector` + `tsvector` Hybrid RRF over ChromaDB
 
-**Decision:** Run ChromaDB as a separate Docker service for semantic runbook search rather than using the `pgvector` PostgreSQL extension.
+**Decision:** Replace the separate ChromaDB container and zero-vector metadata lookup with PostgreSQL `pgvector` (`vector(768)` via Gemini `gemini-embedding-001`) + `tsvector` GIN full-text search fused via Reciprocal Rank Fusion (`1/(60 + rank_vector) + 1/(60 + rank_fts) + 0.005 * service_match`), scoped strictly by `WHERE org_id = $1::uuid`.
 
-**Why:** Primarily operational simplicity during development. The ChromaDB container gives a clean separation between incident data (Prisma-managed Postgres) and runbook embeddings (ChromaDB). The embedding model, collection management, and similarity search are all self-contained.
+**Why:** Running a separate ChromaDB service introduced an extra stateful container and lacked native multi-tenant row-level isolation alongside Prisma-managed organization records. Consolidating onto `pgvector/pgvector:pg15` removes an entire infrastructure dependency, guarantees transactional consistency between runbook metadata and vectors, and enables true hybrid retrieval combining dense semantic embeddings with exact-token lexical ranking (`ts_rank_cd`).
 
-The tradeoff is an extra container. For a production deployment this is a legitimate concern — pgvector would eliminate it. The abstraction is thin enough that switching would be a localized change in `retrieval_node.ts` and `chroma/seed.ts`. This is on the deferred list.
+**Measured Recall Comparison (`packages/agent/runbooks/__tests__/hybridSearch.test.ts`, 8 runbooks, 18 exact-token + semantic + mixed queries):**
+- **Hybrid RRF:** Recall@3 = `1.000` (100.0%), MRR = `1.000`
+- **Vector-Only (`pgvector`):** Recall@3 = `0.944` (94.4%), MRR = `0.914`
+- **Keyword-Only (`tsvector`):** Recall@3 = `0.500` (50.0%), MRR = `0.500`
+
+Hybrid RRF strictly outperforms both single-mode baselines by preserving exact technical identifier precision (`pg_stat_activity`, `lsof`, `allkeys-lru`) while recovering synonym/paraphrase queries.
 
 ---
 

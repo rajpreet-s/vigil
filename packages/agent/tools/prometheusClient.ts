@@ -1,17 +1,38 @@
-import 'dotenv/config';
-
 // ─── Prometheus HTTP client ───────────────────────────────────────────────────
 //
 // Thin wrappers around Prometheus HTTP API v1.
-// Reads PROMETHEUS_QUERY_URL from env (just the base path including /api/v1/query).
+// Strictly requires a per-organization baseUrl — never falls back to
+// process.env.PROMETHEUS_QUERY_URL or localhost:9090.
 //
-// Both functions return formatted plain-text strings — not raw JSON.
-// Keeping formatting here (not in the tool definitions) means the LLM always
-// gets the same readable shape regardless of which tool calls this.
+// Both functions return structured data; formatters convert to readable text.
 
-const BASE_URL = (process.env.PROMETHEUS_QUERY_URL ?? 'http://localhost:9090/api/v1/query')
-    // Strip trailing /query so we can append /query or /query_range ourselves
-    .replace(/\/query$/, '');
+export function normalizePrometheusBaseUrl(baseUrl: string | null | undefined): string {
+    const trimmed = baseUrl?.trim();
+    if (!trimmed) {
+        throw new Error('Prometheus URL is not configured for this organization.');
+    }
+
+    let parsed: URL;
+    try {
+        parsed = new URL(trimmed);
+    } catch {
+        throw new Error('Prometheus URL is invalid for this organization.');
+    }
+
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+        throw new Error('Prometheus URL must use http or https protocol.');
+    }
+
+    let normalized = trimmed
+        .replace(/\/+$/, '')
+        .replace(/\/(query|query_range)$/, '');
+
+    if (!normalized.endsWith('/api/v1')) {
+        normalized = `${normalized}/api/v1`;
+    }
+
+    return normalized;
+}
 
 // ── Instant query ─────────────────────────────────────────────────────────────
 
@@ -22,18 +43,23 @@ export interface InstantResult {
 
 /**
  * Runs a Prometheus instant query (single value at a point in time).
- * Returns the raw result array so callers can format as needed.
+ * Requires a valid per-org baseUrl.
  */
-export async function instantQuery(promql: string, time?: Date): Promise<InstantResult[]> {
+export async function instantQuery(
+    baseUrl: string,
+    promql: string,
+    time?: Date
+): Promise<InstantResult[]> {
+    const resolvedBaseUrl = normalizePrometheusBaseUrl(baseUrl);
     const params = new URLSearchParams({ query: promql });
     if (time) params.set('time', (time.getTime() / 1000).toFixed(3));
 
-    const res = await fetch(`${BASE_URL}/query?${params}`);
+    const res = await fetch(`${resolvedBaseUrl}/query?${params}`);
     if (!res.ok) {
         throw new Error(`Prometheus instant query failed: ${res.status} ${await res.text()}`);
     }
 
-    const body = await res.json() as {
+    const body = (await res.json()) as {
         status: string;
         data: { resultType: string; result: InstantResult[] };
     };
@@ -59,27 +85,29 @@ export interface RangeSeries {
 
 /**
  * Runs a Prometheus range query.
- * Returns structured series data sorted by timestamp.
+ * Requires a valid per-org baseUrl.
  */
 export async function rangeQuery(
+    baseUrl: string,
     promql: string,
     start: Date,
     end: Date,
     stepSeconds: number = 60
 ): Promise<RangeSeries[]> {
+    const resolvedBaseUrl = normalizePrometheusBaseUrl(baseUrl);
     const params = new URLSearchParams({
         query: promql,
         start: (start.getTime() / 1000).toFixed(3),
-        end:   (end.getTime()   / 1000).toFixed(3),
-        step:  String(stepSeconds),
+        end: (end.getTime() / 1000).toFixed(3),
+        step: String(stepSeconds),
     });
 
-    const res = await fetch(`${BASE_URL}/query_range?${params}`);
+    const res = await fetch(`${resolvedBaseUrl}/query_range?${params}`);
     if (!res.ok) {
         throw new Error(`Prometheus range query failed: ${res.status} ${await res.text()}`);
     }
 
-    const body = await res.json() as {
+    const body = (await res.json()) as {
         status: string;
         data: {
             resultType: string;

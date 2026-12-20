@@ -177,7 +177,9 @@ export const AppContextProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           setIsOnboardingComplete(true);
           try {
             localStorage.setItem('vigil_onboarding_completed', 'true');
-          } catch {}
+          } catch {
+            // ignore storage errors in restricted environments
+          }
         }
       })
       .catch(() => {});
@@ -200,19 +202,46 @@ export const AppContextProvider: React.FC<{ children: React.ReactNode }> = ({ ch
           setActiveIncidentsCount(data.activeTotal);
         }
         if (data.data) {
-          const formatted: Incident[] = data.data.map((item: any) => ({
-            id: item.id,
-            title: item.rca_summary ? item.rca_summary.split('\n')[0].replace(/^#+\s*/, '') : `Outage on ${(item.services_affected || []).join(', ') || 'Service'}`,
-            status: item.status === 'APPROVED' || item.status === 'approved' ? 'resolved' : item.status === 'OPEN' || item.status === 'open' || item.status === 'PENDING_REVIEW' || item.status === 'pending_review' ? 'reviewing' : item.status.toLowerCase(),
-            severity: 'critical',
-            timestamp: new Date(item.started_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            source: item.root_cause_service || (item.services_affected && item.services_affected[0]) || 'Unknown Service',
-            alertsCount: item.anomaly_count || 0,
-            confidence: item.confidence ? parseInt(String(item.confidence).replace(/[^0-9]/g, '') || '90', 10) : 90,
-            suspectedRootCause: item.rca_summary || `Affected services: ${(item.services_affected || []).join(', ')}`,
-            impactedServices: item.services_affected || [],
-            timeline: [],
-          }));
+          const formatted: Incident[] = data.data.map((item: any) => {
+            const upperStatus = String(item.status || '').toUpperCase();
+            const normalizedStatus =
+              upperStatus === 'APPROVED' || upperStatus === 'RESOLVED'
+                ? 'resolved'
+                : upperStatus === 'OPEN' || upperStatus === 'PENDING_REVIEW'
+                  ? 'reviewing'
+                  : upperStatus.toLowerCase();
+
+            return {
+              id: item.id,
+              title: item.rca_summary
+                ? item.rca_summary.split('\n')[0].replace(/^#+\s*/, '')
+                : `Outage on ${(item.services_affected || []).join(', ') || 'Service'}`,
+              status: normalizedStatus,
+              severity: 'critical',
+              timestamp: new Date(item.started_at).toLocaleTimeString([], {
+                hour: '2-digit',
+                minute: '2-digit',
+              }),
+              source:
+                item.root_cause_service ||
+                (item.services_affected && item.services_affected[0]) ||
+                'Unknown Service',
+              alertsCount: item.anomaly_count || 0,
+              confidence: item.confidence
+                ? parseInt(String(item.confidence).replace(/[^0-9]/g, '') || '90', 10)
+                : 90,
+              suspectedRootCause:
+                item.rca_summary ||
+                `Affected services: ${(item.services_affected || []).join(', ')}`,
+              impactedServices: item.services_affected || [],
+              timeline: [],
+              resolved_at: item.resolved_at ?? null,
+              mttr_seconds: item.mttr_seconds ?? null,
+              auto_resolved: Boolean(item.auto_resolved),
+              is_flapping: Boolean(item.is_flapping),
+              flap_count: item.flap_count ?? 0,
+            };
+          });
           setIncidents(formatted);
           setSelectedIncidentId((current) => {
             if (!current && formatted.length > 0) {
@@ -363,10 +392,16 @@ export const AppContextProvider: React.FC<{ children: React.ReactNode }> = ({ ch
         const res = await fetch(`/api/incidents/${selectedIncidentId}`);
         if (res.ok && isMounted) {
           const data = await res.json();
+          const lowerStatus = String(data.status || '').toLowerCase();
           const formatted: Incident = {
             id: data.id,
             title: data.title,
-            status: data.status === 'approved' ? 'resolved' : data.status === 'open' || data.status === 'pending_review' ? 'reviewing' : data.status,
+            status:
+              lowerStatus === 'approved' || lowerStatus === 'resolved'
+                ? 'resolved'
+                : lowerStatus === 'open' || lowerStatus === 'pending_review'
+                  ? 'reviewing'
+                  : lowerStatus,
             severity: data.severity || 'critical',
             timestamp: new Date(data.started_at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
             source: data.source || data.services_affected[0] || 'Unknown Service',
@@ -381,6 +416,12 @@ export const AppContextProvider: React.FC<{ children: React.ReactNode }> = ({ ch
             ruled_out: data.ruled_out || [],
             fix_steps: data.fix_steps || [],
             root_cause_metric: data.root_cause_metric || null,
+            scoring_breakdown: data.scoring_breakdown || null,
+            resolved_at: data.resolved_at ?? null,
+            mttr_seconds: data.mttr_seconds ?? null,
+            auto_resolved: Boolean(data.auto_resolved),
+            is_flapping: Boolean(data.is_flapping),
+            flap_count: data.flap_count ?? 0,
           };
           setSelectedIncident(formatted);
           if (data.rca_summary) {

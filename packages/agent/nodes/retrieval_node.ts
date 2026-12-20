@@ -1,60 +1,75 @@
 import { AgentStateSchema } from '../agentStateSchema.js';
 import { logger } from '../../shared/index.js';
-import { queryRunbooks } from '../chroma/runbooks.js';
+import { GeminiEmbeddingProvider, queryRunbooks } from '../runbooks/search.js';
 
 const log = logger.child({ context: 'retrieval_node' });
 
 // ─── retrieval_node ───────────────────────────────────────────────────────────
 //
-// Fetches the most relevant runbooks from ChromaDB for the root cause candidate.
+// Fetches the most relevant runbooks via org-scoped pgvector + full-text RRF
+// hybrid search for the root cause candidate.
 //
-// The query text is a natural-language sentence describing the incident context
-// (service + metric name). ChromaDB embeds this and returns the semantically
-// closest runbook chunks, which the rca_node injects into its LLM prompt to
-// answer: "what broke, what caused it, did we cause it, what do I do".
-//
-// Returns: runbookChunks — [{content, metadata}] written to state so rca_node
-// can access them without re-querying Chroma.
+// Strictly requires state.orgConfig.orgId and decrypted state.orgConfig.geminiApiKey;
+// if either is missing, logs a warning and degrades gracefully with empty chunks
+// without ever querying across organizations.
 
 export async function retrieval_node(
     state: typeof AgentStateSchema.State
 ): Promise<Partial<typeof AgentStateSchema.State>> {
-    const { rootCauseCandidate } = state;
+    const { rootCauseCandidate, orgConfig } = state;
 
-    // If there is no candidate yet, we have nothing to search for.
-    // Return an empty result and let rca_node handle it with what it has.
     if (!rootCauseCandidate) {
         log.warn('retrieval_node: no rootCauseCandidate — skipping runbook retrieval');
         return { runbookChunks: [] };
     }
 
-    const { service_name: serviceName, metric_name: metricName } = rootCauseCandidate;
+    const orgId = orgConfig?.orgId?.trim();
+    const geminiApiKey = orgConfig?.geminiApiKey?.trim();
 
-    // Build a descriptive query sentence rather than passing a raw metric name.
-    // The embedding model needs natural language to find semantically relevant
-    // runbooks — "http_request_duration_seconds" alone is a poor query.
-    const incidentContext = `high/ medium ${metricName} anomaly detected on service ${serviceName}`;
+    if (!orgId || !geminiApiKey) {
+        log.warn(
+            {
+                hasOrgId: Boolean(orgId),
+                hasGeminiApiKey: Boolean(geminiApiKey),
+            },
+            'retrieval_node: missing orgId or per-org geminiApiKey — skipping runbook retrieval'
+        );
+        return { runbookChunks: [] };
+    }
+
+    const { service_name: serviceName, metric_name: metricName } = rootCauseCandidate;
+    const incidentContext = `high/medium ${metricName} anomaly detected on service ${serviceName}`;
 
     log.info(
-        { serviceName, metricName, incidentContext },
-        'retrieval_node: querying runbooks'
+        { orgId, serviceName, metricName, incidentContext },
+        'retrieval_node: querying runbooks via pgvector + tsvector hybrid search'
     );
 
     try {
-        const results = await queryRunbooks(incidentContext, serviceName);
+        const embedder = new GeminiEmbeddingProvider(geminiApiKey);
+        const results = await queryRunbooks(incidentContext, {
+            orgId,
+            serviceName,
+            topK: 3,
+            mode: 'hybrid',
+            embedder,
+        });
 
-        // ChromaDB returns parallel arrays: documents[0] and metadatas[0] are
-        // the results for our single queryText. Zip them into typed objects.
-        const documents = results.documents?.[0] ?? [];
-        const metadatas  = results.metadatas?.[0]  ?? [];
-
-        const runbookChunks = (documents as (string | null)[]).map((content: string | null, idx: number) => ({
-            content,
-            metadata: metadatas[idx] ?? null,
+        const runbookChunks = results.map((r) => ({
+            content: r.content,
+            metadata: {
+                title: r.title,
+                service_name: r.serviceName ?? 'all',
+                external_id: r.externalId,
+                score: r.rrfScore,
+                rrfScore: r.rrfScore,
+                vectorSimilarity: r.vectorSimilarity,
+                ftsScore: r.ftsScore,
+            },
         }));
 
         log.info(
-            { count: runbookChunks.length, serviceName },
+            { orgId, count: runbookChunks.length, serviceName },
             'retrieval_node: runbooks retrieved'
         );
 
@@ -63,8 +78,8 @@ export async function retrieval_node(
         // Retrieval failure is non-fatal — rca_node can still run without
         // runbooks, it will just have less context to reason from.
         log.error(
-            { serviceName, metricName, err },
-            'retrieval_node: runbook query failed — returning empty chunks'
+            { orgId, serviceName, metricName, err },
+            'retrieval_node: hybrid runbook query failed — returning empty chunks'
         );
         return { runbookChunks: [] };
     }

@@ -1,7 +1,8 @@
 import { Annotation } from '@langchain/langgraph';
 import { BaseMessage } from '@langchain/core/messages';
-import { Anomaly, DeployEvent, Runbook } from '@prisma/client';
+import { Anomaly, DeployEvent } from '@prisma/client';
 import type { TopologyGraph } from '../shared/topology/types.js';
+import type { RootCauseScoringBreakdown } from '../shared/types.js';
 
 export const AgentStateSchema = Annotation.Root({
     messages: Annotation<BaseMessage[]>({
@@ -14,6 +15,10 @@ export const AgentStateSchema = Annotation.Root({
     incidentId: Annotation<string>({
         reducer: (_left, right) => right,
         default: () => '',
+    }),
+    incidentStartedAt: Annotation<Date | null>({
+        reducer: (_left, right) => right,
+        default: () => null,
     }),
 
     // ─── Run status ────────────────────────────────────────────────────────────
@@ -53,6 +58,10 @@ export const AgentStateSchema = Annotation.Root({
         reducer: (_left, right) => right,
         default: () => null,
     }),
+    scoringBreakdown: Annotation<RootCauseScoringBreakdown | null>({
+        reducer: (_left, right) => right,
+        default: () => null,
+    }),
 
     // ─── Deploy correlation ────────────────────────────────────────────────────
     recentDeployments: Annotation<DeployEvent[]>({
@@ -64,7 +73,7 @@ export const AgentStateSchema = Annotation.Root({
         default: () => null,
     }),
 
-    // ChromaDB vector-search results from retrieval_node.
+    // Hybrid pgvector + full-text search results from retrieval_node.
     // Distinct from the Prisma `runbooks` table mirror — these are the raw
     // semantic matches (content + metadata) that get injected into the LLM prompt.
     runbookChunks: Annotation<
@@ -127,11 +136,17 @@ export const AgentStateSchema = Annotation.Root({
     }),
 
     // ─── Organization Configuration ────────────────────────────────────────────
-    // Company-level settings (Gemini API key, model, Slack webhook) fetched from DB
+    // Company-level settings (decrypted Gemini API key, model, Prometheus, Slack) fetched from DB
     orgConfig: Annotation<{
+        orgId: string;
         geminiApiKey?: string | null;
         geminiModel?: string | null;
+        prometheusUrl?: string | null;
         slackWebhookUrl?: string | null;
+        slackBotToken?: string | null;
+        slackOncallUserId?: string | null;
+        slackIncidentsChannel?: string | null;
+        slackSigningSecret?: string | null;
         deployWindowMinutes?: number | null;
     } | null>({
         reducer: (_left, right) => right,

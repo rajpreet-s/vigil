@@ -6,7 +6,15 @@ export type ISOTimestamp = string & { readonly __brand: "ISOTimestamp" };
 export const SEVERITY_LEVELS = ["CRITICAL", "WARNING"] as const;
 export type Severity = typeof SEVERITY_LEVELS[number];
 
-export const INCIDENT_STATUSES = ["OPEN", "PENDING_REVIEW", "APPROVED", "DISMISSED"] as const;
+export const INCIDENT_STATUSES = [
+    "OPEN",
+    "PENDING_REVIEW",
+    "APPROVED",
+    "DISMISSED",
+    "PROCESSING",
+    "FAILED",
+    "RESOLVED",
+] as const;
 export type IncidentStatus = typeof INCIDENT_STATUSES[number];
 
 // Standard Prometheus metric names used across the always-fetch checklist,
@@ -69,15 +77,14 @@ export interface DeployEvent {
 
 // ─── Runbooks ────────────────────────────────────────────────────────────────
 
-// Metadata for a runbook stored in ChromaDB.
-// ChromaDB holds the vector embedding; this type mirrors the PostgreSQL
-// metadata row used by the runbook management UI.
+// Runbook stored in PostgreSQL with pgvector embedding and tsvector search.
 export interface Runbook {
     id: UUID;
-    chroma_id: string; // ChromaDB document ID — used for updates/deletes
+    external_id: string; // stable identifier scoped by org_id
     title: string;
     service_name?: string; // undefined = applies to all services
     file_path?: string; // original Markdown source, for re-ingestion
+    content?: string;
     created_at: ISOTimestamp;
     updated_at: ISOTimestamp;
 }
@@ -102,7 +109,37 @@ export interface Anomaly extends MetricEvent {
     processed: boolean;
 }
 
-// ─── Correlation ─────────────────────────────────────────────────────────────
+// ─── Correlation & Root-Cause Scoring ────────────────────────────────────────
+
+export interface RootCauseCandidateScore {
+    service_name: string;
+    metric_name: string;
+    anomaly_id: string;
+    severity: string;
+    detected_at: string; // ISO
+    effective_onset_at: string; // ISO (detected_at - for_duration_seconds)
+    for_duration_seconds: number;
+    anomalous_upstream_count: number;
+    anomalous_downstream_count: number;
+    topological_depth_score: number; // 0..40
+    for_duration_score: number;      // 0..25
+    severity_score: number;          // 0..20
+    deploy_proximity_score: number;  // 0..15
+    total_score: number;             // 0..100
+}
+
+export interface RootCauseScoringBreakdown {
+    algorithm: 'topological-weighted-v1';
+    selected_service: string | null;
+    confidence: 'HIGH' | 'MEDIUM' | 'LOW';
+    weights: {
+        topological_depth: number;
+        for_duration: number;
+        severity: number;
+        deploy_proximity: number;
+    };
+    candidates: RootCauseCandidateScore[];
+}
 
 // One item from the standard investigation checklist the correlate_node always
 // checks. Records what was examined and what was found — powers the
@@ -129,14 +166,15 @@ export interface CausalLink {
     evidence: string; // human-readable reason for the arrow
     topology_confirmed: boolean; // did the topology map confirm direction?
 }
+
 export interface Incident {
     id: UUID;
     thread_id: UUID;
     status: IncidentStatus;
-    
+
     // Affiliation
     services_affected: string[];
-    
+
     // Core Diagnostics & Timeline
     root_cause_metric?: {
         metric: MetricName;
@@ -152,32 +190,27 @@ export interface Incident {
     causal_chain?: CausalLink[];
     blast_radius: string[];
     ruled_out?: RuledOutItem[];
-    
+    scoring_breakdown?: RootCauseScoringBreakdown | null;
+
     // LLM Report Data
     root_cause_service?: string;
     rca_summary?: string;
     fix_steps?: string[];
     confidence?: string; // 'HIGH' | 'MEDIUM' | 'LOW'
-    
+
     // Orchestration & Notification
     llm_fallback: boolean;
     llm_unavailable: boolean;
     notification_sent: boolean;
-    
-    // Timing
+
+    // Timing & Lifecycle
     started_at: ISOTimestamp;
     updated_at: ISOTimestamp;
     resolved_at?: ISOTimestamp;
-}
-
-export interface Runbook {
-    id: UUID;
-    chroma_id: string;
-    title: string;
-    service_name?: string;
-    file_path?: string;
-    created_at: ISOTimestamp;
-    updated_at: ISOTimestamp;
+    mttr_seconds?: number | null;
+    auto_resolved?: boolean;
+    is_flapping?: boolean;
+    flap_count?: number;
 }
 
 // Backwards compatibility aliases
